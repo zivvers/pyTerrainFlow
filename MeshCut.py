@@ -3425,7 +3425,6 @@ class MeshCut:
             and self.bounds.bottom <= point[1] <= self.bounds.top
         )
 
-
 if __name__ == "__main__":
 
     cfg = load_config()

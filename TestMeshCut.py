@@ -2196,6 +2196,86 @@ class TestMeshCut(unittest.TestCase):
                     , True )
 
 
+    def test_triangle_clip( self ):
+        #
+        #
+        # Triangle Polygon Clip Intersection
+        #
+        tri_index=0
+        vert_indices = self.mesh.index_array[tri_index]
+
+        min_x,max_y =self.mesh.get_point(0,0)[:2]
+        max_x,min_y =self.mesh.get_point(1,1)[:2]
+
+        clip_p0 = self.mesh.get_point(vert_indices[2])[:2]
+        clip_p1 = self.mesh.get_point(vert_indices[1])[:2]
+        clip_p2 = self.mesh.get_point(vert_indices[0])[:2]
+
+        clip_points = [clip_p0, clip_p1, clip_p2]
+
+        extent = [ min_x - 1,\
+            max_x + 1,\
+            min_y - 1, \
+            max_y + 1 ]
+
+        inters_list = self.mesh.clip_mesh_edges_degenerate(clip_p0 , clip_p1, (0,1), 3)
+        add_letter(inters_list)
+
+        file_path =  self.cfg.output_dir / f"perfect_triangle_e0.png"
+
+        titl = "Triangle Clip Polygon Edge 0"
+        plt.close()
+        plot_points( titl
+                    , self.triang 
+                    , self.mesh
+                    , [clip_p0, clip_p1]
+                    , inters_list
+                    , clip_points
+                    , file_path 
+                    , [0, 2, 6, 7, 12]
+                    , False
+                    , extent 
+                    , False )
+
+        inters_list = self.mesh.clip_mesh_edges_degenerate(clip_p1 , clip_p2, (0,1), 3)
+        add_letter(inters_list)
+
+        file_path = self.cfg.output_dir / f"perfect_triangle_e1.png"
+
+        titl = "Triangle Clip Polygon Edge 1"
+        plt.close()
+        plot_points( titl
+                    , self.triang 
+                    , self.mesh
+                    , [clip_p1, clip_p2]
+                    , inters_list
+                    , clip_points
+                    , file_path 
+                    , [0, 2, 6, 7, 12]
+                    , False
+                    , extent 
+                    , False )
+
+        inters_list = self.mesh.clip_mesh_edges_degenerate(clip_p2 , clip_p0, (0,1), 3)
+        add_letter(inters_list)
+
+        file_path =  self.cfg.output_dir / f"perfect_triangle_e2.png"
+
+        titl = "Triangle Clip Polygon Edge 2"
+        plt.close()
+        plot_points( titl
+                    , self.triang 
+                    , self.mesh
+                    , [clip_p2, clip_p0]
+                    , inters_list
+                    , clip_points
+                    , file_path 
+                    , [0, 2, 6, 7, 12]
+                    , False
+                    , extent 
+                    , False )
+
+
 
 if __name__ == "__main__":
     sys.stdout = sys.__stdout__

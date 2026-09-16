@@ -2450,12 +2450,11 @@ if __name__ == "__main__":
         #
 
 
-        '''
 
         road_points, road_index = promesheus.read_filter_gpkg(gpkg_file)
 
 
-        '''
+    
 
         '''
         # uncomment this!
