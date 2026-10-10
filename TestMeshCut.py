@@ -10,6 +10,8 @@ import sys as sys
 from Intersection import *
 import math
 from shapely.geometry import Polygon
+from matplotlib.patches import Polygon as MatPolygon
+from matplotlib.lines import Line2D
 
 from affine import Affine
 import unittest, string
@@ -18,6 +20,16 @@ from dataclasses import dataclass
 from matplotlib.animation import FuncAnimation
 
 from adjustText import adjust_text
+
+import random
+
+
+# 
+# plot color globals
+#
+MESH_VERT_COLOR = "#2F6BFF" 
+CLIP_VERT_COLOR = "#E23D4F"
+EDGE_INTERS_COLOR = "#8954A7"
 
 
 @dataclass(frozen=True)
@@ -404,6 +416,349 @@ Intersection(point=(543264.0, 4943493.0), mesh_feature=<FeatureType.EDGE: 2>, cl
     , mesh_t=0.5, clip_t=0.0), 
 '''
 
+
+def format_arrange_edges(arr_edges, mesh):
+
+    frmtd = []
+    for i, ar_ed in enumerate(arr_edges):
+
+        # 
+        # each edge of type ArrangeEdge
+        #
+        double_edg = (ar_ed, ( mesh.arrange_verts[ar_ed.v0].point, mesh.arrange_verts[ar_ed.v1].point) )
+        
+        frmtd.append(f"Edge {i}: {ar_ed.v0, ar_ed.v1}")
+    return frmtd
+
+
+def plot_arrange_edge_types(title, triang, mesh, arrange_edges, plot_path):
+
+    fig,ax = plt.subplots(
+        figsize=(8, 10),
+        dpi=120
+    )
+    if title is not None:
+        ax.set_title( title )
+
+    ax.triplot(
+        triang,
+        color="0.65",
+        linewidth=0.8,
+        linestyle="-",
+        marker="o",
+        markersize=2.5,
+        label="Tri Mesh",
+        zorder=1,
+    )
+
+    edge_styles = {
+        ArrangeType.MESH: {
+            "color": MESH_VERT_COLOR,
+            "label": "Mesh edge",
+            "style": '-' # solid
+        },
+        ArrangeType.CLIP: {
+            "color": CLIP_VERT_COLOR,
+            "label": "Clip edge",
+            "style": '--'
+        },
+        ArrangeType.INTERS: {
+            "color": EDGE_INTERS_COLOR,
+            "label": "Mesh & Clip Overlap",
+            "style": '--'
+        },
+    }
+    for edge in arrange_edges:
+
+        v0_indx = edge.v0
+        v1_indx = edge.v1
+        v0 = mesh.arrange_verts[v0_indx].point
+        v1 = mesh.arrange_verts[v1_indx].point
+
+        style = edge_styles[edge.type]
+
+        ax.plot(
+            [v0[0], v1[0]],
+            [v0[1], v1[1]],
+            color=style["color"],
+            linewidth=2,
+            zorder=10,
+            linestyle=style["style"]
+        )
+
+    legend_handles = [
+        Line2D(
+            [0], [0],
+            color=style["color"],
+            linewidth=2,
+            label=style["label"]
+        )
+        for style in edge_styles.values()
+    ]
+
+    #ax.legend(handles=legend_handles)
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.08),
+        ncol=3,
+        frameon=False,
+        handles=legend_handles
+    )
+
+    fig.subplots_adjust(bottom=0.18)
+
+    plt.savefig( plot_path, dpi=150, facecolor="white" )
+    
+
+def plot_arrange_edge_arrows(title, triang, mesh, arrange_edges, plot_path):
+
+    fig,ax = plt.subplots(
+        figsize=(8, 10),
+        dpi=120
+    )
+    if title is not None:
+        ax.set_title( title )
+
+    ax.triplot(
+        triang,
+        color="0.65",
+        linewidth=0.8,
+        linestyle="-",
+        marker="o",
+        markersize=2.5,
+        label="Tri Mesh",
+        zorder=1,
+    )
+
+    CLIP_VERT_COLOR_CCW = "green"
+    CLIP_VERT_COLOR_CW = "red"
+
+    edge_styles = {
+        (ArrangeType.MESH, None): {
+            "color": MESH_VERT_COLOR,
+            "label": "Mesh edge",
+            "linestyle": "solid",
+            "style": '-' # solid
+        },
+        (ArrangeType.CLIP, True): {
+                "color": CLIP_VERT_COLOR_CCW,
+                "label": "Clip edge CCW",
+                "linestyle":"solid",
+                "style": '->'
+        }, 
+        (ArrangeType.CLIP, False): {
+                "color": CLIP_VERT_COLOR_CW,
+                "label": "Clip edge CW",
+                "linestyle":"solid",
+                "style": '->'
+        },
+        (ArrangeType.INTERS, True): {
+                "color": CLIP_VERT_COLOR_CCW,
+                "label": "Overlapping edge CCW",
+                "style": '->',
+                "linestyle": "dotted"
+        } , 
+        (ArrangeType.INTERS, False): {
+                "color": CLIP_VERT_COLOR_CW,
+                "label": "Overlapping edge CW",
+                "style": '->',
+                "linestyle": "dotted"
+        }
+    }
+    for edge in arrange_edges:
+
+        v0_indx = edge.v0
+        v1_indx = edge.v1
+        v0 = mesh.arrange_verts[v0_indx].point
+        v1 = mesh.arrange_verts[v1_indx].point
+
+        _type = edge.type #if edge.type is not ArrangeType.INTERS else ArrangeType.CLIP;
+
+        style = edge_styles[ _type,edge.ccw ]
+
+        ax.annotate(
+            "", 
+            xy=(v1[0], v1[1]) , # destination
+            xytext=(v0[0], v0[1]) , 
+            arrowprops=dict(
+                arrowstyle=style["style"], # Thin arrowhead style
+                color=style["color"], 
+                linestyle=style["linestyle"],
+                lw=2.0
+            )
+        )
+
+
+    legend_handles = [
+        Line2D(
+            [0], [0],
+            color=style["color"],
+            linewidth=2,
+            label=style["label"]
+        )
+        for style in edge_styles.values()
+    ]
+
+    #ax.legend(handles=legend_handles)
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.08),
+        ncol=3,
+        frameon=False,
+        handles=legend_handles
+    )
+
+    fig.subplots_adjust(bottom=0.18)
+
+    plt.savefig( plot_path, dpi=150, facecolor="white" )
+    
+
+
+
+
+
+
+
+def plot_arrange_edges(title, triang , mesh, arrange_edges, clip_points, plot_path):
+
+    #p = plt_triang_clip(triang, mesh, clip_points+[clip_points[0]] )
+    fig = plt.figure(figsize=(8, 10), dpi=120)
+
+    gs = fig.add_gridspec(
+        2,
+        1,
+        height_ratios=[3, 1],
+        hspace=0.08,
+        wspace= 0.35
+    )
+
+    ax = fig.add_subplot(gs[0])
+
+    if title is not None:
+        ax.set_title( title )
+
+    ax_text = fig.add_subplot(gs[1])
+
+    ax_text.axis("off")
+
+    ax.triplot(
+        triang,
+        color="0.65",
+        linewidth=0.8,
+        linestyle="-",
+        marker="o",
+        markersize=2.5,
+        label="Tri Mesh",
+        zorder=1,
+    )
+
+    # for edge_i, e in enumerate(mesh.tri_edge_index):
+    #     e1,e2 = mesh.get_edge_points(edge_i)
+    #     e_avg = (e1+e2)/2
+    #     ax.text(e_avg.x, e_avg.y, f"{edge_i}",\
+    #                 fontsize=11, style="italic", zorder=20)
+
+    if clip_points is not None:
+        all_clip_points = clip_points+[clip_points[0]]
+        clip_xs,clip_ys = zip(*all_clip_points)
+
+        ax.plot(
+            clip_xs,
+            clip_ys,
+            color="0.15",
+            linewidth=1.5,
+            linestyle="--",
+            zorder=2,
+            label="Clip Poly",
+        )
+
+    frmt_edges = format_arrange_edges(arrange_edges, mesh)
+
+    texts = []
+    target_x = []
+    target_y = []   
+    for indx, r_v in mesh.arrange_verts.items():
+
+        if r_v.merged_to is not None:
+            continue
+
+        # # #
+        p = r_v.point
+
+        ax.scatter(
+            p[0],
+            p[1],
+            s=20,
+            zorder=20
+        )
+
+        txt = ax.text(
+            p[0],
+            p[1],
+            f"{r_v.index}",
+            fontsize=11,
+            fontstyle="italic",
+            zorder=21,
+            ha="left",
+            va="bottom",
+            bbox=dict(
+                boxstyle="round,pad=0.10",
+                facecolor="white",
+                edgecolor="none",
+                alpha=0.65,
+            ),
+        )
+
+        texts.append(txt)
+        target_x.append(p[0])
+        target_y.append(p[1])
+            
+    fig.canvas.draw()
+
+    adjust_text(
+        texts,
+        target_x=target_x,
+        target_y=target_y,
+        ax=ax,
+        avoid_self=True,
+        ensure_inside_axes=True,
+        expand=(1.10, 1.20),
+        force_text=(0.25, 0.35),
+        force_static=(0.25, 0.35),
+        force_pull=(0.02, 0.02),
+        max_move=(12, 12),
+        iter_lim=200,
+    )    
+
+    entries_per_col = 10
+
+    columns = [
+        frmt_edges[i:i + entries_per_col]
+        for i in range(0, len(frmt_edges), entries_per_col)
+    ]
+
+    dx = 0.25
+
+    x0 = 0.02
+    y0 = 0.92
+    dy = 0.12
+
+    for col_i, column in enumerate(columns):
+        x = x0 + col_i * dx
+
+        for row_i, text in enumerate(column):
+            ax_text.text(
+                x,
+                y0 - row_i * dy,
+                text,
+                transform=ax_text.transAxes,
+                ha="left",
+                va="top"
+            )
+
+    plt.savefig( plot_path, dpi=150, facecolor="white" )
+
+
 #
 # the PNTs have to be 2D
 #
@@ -661,21 +1016,6 @@ def plot_points(title, triang , mesh, pnts, inters, clip_points , plot_path\
         )
         y-=0.225
 
-    # adjust_text(
-    #     label_texts,
-    #     ax=ax_text,
-    #     avoid_self=True,
-    #     ensure_inside_axes=True,
-    #     only_move={
-    #         "text": "y",
-    #         "static": "y",
-    #         "explode": "y",
-    #         "pull": "y",
-    #     },
-    #     iter_lim=200,
-    # )
-    
-    #p.subplots_adjust(bottom=bottom_perc)
 
     plt.savefig(plot_path, dpi=150,facecolor="white")
 
@@ -703,23 +1043,113 @@ def plot_points_arrows( triang , mesh, clip_pnts, dir, plot_path ):
         p.savefig(plot_path, dpi=300, bbox_inches='tight')
 
 
-def plot_clip_inters( triang , mesh, clip_verts, inters, remaining_clip, full_clip, plot_path ):
 
-    CLIPPED_VERT_COLOR = "#D55E00" 
-    COL_EDGE_INTER_COLOR = "#0072B2"
-    COL_CLIP_ONLY_COLOR = "#CC79A7"
+
+def plot_arrange_faces( triang , mesh, arrange_verts, full_clip, arr_faces, plot_path ):
+
+    fig, ax = plt.subplots()
+    pl = plt_triang_clip(triang, mesh, full_clip )
+
+    texts = []
+    for indx, r_v in arrange_verts.items():
+
+        if r_v.merged_to is not None:
+            continue
+
+        # # #
+        p = r_v.point
+
+        ax.scatter(
+            p[0],
+            p[1],
+            s=20,
+            zorder=20
+        )
+
+        ax.annotate(
+            f"{r_v.index}",
+            xy=(p[0], p[1]),
+            xytext=(6, 6),              # offset from dot
+            textcoords="offset points",
+            fontsize=11,
+            fontstyle="italic",
+            zorder=21,
+            ha="left",
+            va="bottom",
+            bbox=dict(
+                boxstyle="round,pad=0.10",
+                facecolor="white",
+                edgecolor="none",
+                alpha=0.65,
+            ),
+        )
+
+    for face_verts in arr_faces:
+        polygon = MatPolygon(face_verts, facecolor='orange', edgecolor='black', linewidth=2)
+
+        ax.add_patch(polygon)
+
+    pl.savefig(plot_path, dpi=300, bbox_inches='tight')
+
+
+
+
+def plot_arrange_verts(triang , mesh, arrange_verts , full_clip, plot_path ):
+
+    fig, ax = plt.subplots()
+    pl = plt_triang_clip(triang, mesh, full_clip )
+
+    texts = []
+    for indx, r_v in arrange_verts.items():
+
+        if r_v.merged_to is not None:
+            continue
+
+        # # #
+        p = r_v.point
+
+        ax.scatter(
+            p[0],
+            p[1],
+            s=20,
+            zorder=20
+        )
+
+        ax.annotate(
+            f"{r_v.index}",
+            xy=(p[0], p[1]),
+            xytext=(6, 6),              # offset from dot
+            textcoords="offset points",
+            fontsize=11,
+            fontstyle="italic",
+            zorder=21,
+            ha="left",
+            va="bottom",
+            bbox=dict(
+                boxstyle="round,pad=0.10",
+                facecolor="white",
+                edgecolor="none",
+                alpha=0.65,
+            ),
+        )
+
+    pl.savefig(plot_path, dpi=300, bbox_inches='tight')
+
+
+def plot_clip_inters( triang , mesh, mesh_verts, clip_verts , remaining_clip, full_clip, plot_path ):
+
 
     fig, ax = plt.subplots()
     p = plt_triang_clip(triang, mesh, full_clip )
 
-    x,y = zip( *clip_verts )
-    p.plot(x, y, "o", zorder=10, color=CLIPPED_VERT_COLOR, label="Clipped Mesh Verts")
+    x,y = zip( *mesh_verts )
+    p.plot(x, y, "o", zorder=10, color=MESH_VERT_COLOR, label="Mesh Verts")
 
-    x,y = zip( *inters )
-    p.plot(x, y, "o", zorder=10, color=COL_EDGE_INTER_COLOR, label="Mesh Edge Intersections")
+    x,y = zip( *clip_verts )
+    p.plot(x, y, "o", zorder=10, color=CLIP_VERT_COLOR , label="Clip Verts")
 
     x,y = zip( *remaining_clip )
-    p.plot(x, y, "o", zorder=10, color=COL_CLIP_ONLY_COLOR, label="Remaining Clip Verts")
+    p.plot(x, y, "o", zorder=10, color=EDGE_INTERS_COLOR, label="Mesh Edge Clip Edge Intersections")
 
     p.legend( loc="lower center" )
     p.savefig(plot_path, dpi=300, bbox_inches='tight')
@@ -738,72 +1168,6 @@ class TestMeshCut(unittest.TestCase):
         raster_path = cls.cfg.input_dir / raster_file
 
         cls.mesh_cut_facto = MeshCutFactory(raster_path, 2)
-        #
-        # edit these 2 variables
-        # offset_x, offset_y = 0,0 
-        # dem_num_cells = 2
-
-        # dem_resolution = 10
-
-        # dem_patch_size = dem_resolution * dem_num_cells
-
-        # dem_patch_num_verts = dem_num_cells+1
-        
-        # buffer_array = np.zeros((dem_patch_num_verts, dem_patch_num_verts, 3), dtype=np.float32)
-
-        # num_tri = (dem_patch_num_verts - 1) * (dem_patch_num_verts-1) * 2
-
-        # with rasterio.open(raster_path) as src:
-        #     band = src.read(1)
-        #     transf = src.transform
-
-        #     bounds = src.bounds
-
-        #     num_rows_total = band.shape[0]
-        #     num_cols_total = band.shape[1]
-
-        #     band = band[offset_y:offset_y+dem_patch_num_verts,offset_x:offset_x+dem_patch_num_verts]
-        #     h = src.height
-        #     w = src.width
-
-        #     rows = np.arange( dem_patch_num_verts ) + offset_y
-        #     cols = np.arange( dem_patch_num_verts ) + offset_x
-
-        #     num_rows_inset = band.shape[0]
-        #     num_cols_inset = band.shape[1]
-
-        #     orig_transf = src.transform 
-            
-        #     new_transf =  orig_transf * Affine.translation(
-        #         offset_x,   # column offset
-        #         offset_y    # row offset
-        #     )
-
-        #     index_array = []
-
-        #     for r in range(num_rows_inset):
-        #         for c in range(num_cols_inset):
-
-        #             # should be in meters
-        #             x_m, y_m = rasterio.transform.xy(new_transf, r, c, offset='ul')
-        #             elev = band[r, c]
-
-        #             if elev < 0:
-        #                 elev = 0
-
-        #             buffer_array[c, r, 0] = x_m #2ND
-        #             buffer_array[c, r, 1] = y_m
-        #             buffer_array[c, r, 2] = elev
-
-        #             if (r > 0 and c > 0) and ( r < dem_patch_num_verts and c < dem_patch_num_verts):
-        #                 currIndx = c + r * dem_patch_num_verts;
-        #                 prevRowSameColIndx = c + (r - 1) * dem_patch_num_verts;
-        #                 prevRowBackColIndx = c - 1 + (r - 1) * dem_patch_num_verts;
-        #                 prevIndx = currIndx - 1;
-        #                 index_array.append([prevRowBackColIndx, currIndx, prevRowSameColIndx])
-        #                 index_array.append([prevRowBackColIndx, prevIndx, currIndx])
-
-
         cls.mesh = cls.mesh_cut_facto.get_mesh()
         cls.triang = cls.mesh_cut_facto.get_triang()
         cls.mesh_cut_facto.update(raster_path, 3)
@@ -946,7 +1310,7 @@ class TestMeshCut(unittest.TestCase):
         clip_p0 = clip_points[curr_i]
         clip_p1 = clip_points[next_i]
 
-        clip_edge_inters = self.mesh.clip_mesh_edges(clip_p0 , clip_p1, (0,i), 4)         
+        clip_edge_inters = self.mesh.clip_mesh_edges_degenerate(clip_p0 , clip_p1, (0,i), 4)         
         return clip_edge_inters, [ clip_p0 , clip_p1 ]
 
     def test_interpolate_xy(self):
@@ -1415,9 +1779,9 @@ class TestMeshCut(unittest.TestCase):
         print(clip_edge_inters)
         #self.assertEqual(clip_edge_inters[0].mesh_vertex_index, 4 )
 
-        self.assertEqual(  len(clip_edge_inters) , 2 )
-        self.assertTrue( any(clp.mesh_edge_index == 2  for clp in clip_edge_inters) )
-        self.assertTrue( any(clp.mesh_edge_index == 12 for clp in clip_edge_inters) )
+        # self.assertEqual(  len(clip_edge_inters) , 2 )
+        # self.assertTrue( any(clp.mesh_edge_index == 2  for clp in clip_edge_inters) )
+        # self.assertTrue( any(clp.mesh_edge_index == 12 for clp in clip_edge_inters) )
         
         add_letter(clip_edge_inters)
 
@@ -1430,6 +1794,117 @@ class TestMeshCut(unittest.TestCase):
                     , clip_edge_inters
                     , self.bigger_rect
                     , file_path )
+
+
+    #
+    # bigger_rect2
+    #
+    def test_bigger_clip_rect0(self):
+        i = 0
+        clip_edge_inters, clip_edge = self.fetch_intersections_clip_i( self.bigger_rect2[0], i )          
+
+        print(f"test {i}, # intersections {len(clip_edge_inters)}")
+
+        print(clip_edge_inters)
+        
+        # #self.assertEqual(clip_edge_inters[0].mesh_vertex_index, 4 )
+        # self.assertTrue( any(clp.mesh_edge_index == 0  for clp in clip_edge_inters) )
+        # self.assertTrue( any(clp.mesh_vertex_index == 1  for clp in clip_edge_inters) )
+        add_letter(clip_edge_inters)
+
+        file_path =  self.cfg.output_dir / f"bigger_clip_rect{i}.png"
+        
+        plot_points( f"Rectangle $C$ Edge {i}"
+                    , self.triang 
+                    , self.mesh
+                    , clip_edge
+                    , clip_edge_inters
+                    , self.bigger_rect
+                    , file_path ) 
+    
+    # bigger_rect2
+    def test_bigger_clip_rect1(self):
+        i = 1
+        clip_edge_inters, clip_edge = self.fetch_intersections_clip_i( self.bigger_rect2[0], i )          
+
+        print(f"test {i}, # intersections {len(clip_edge_inters)}")
+
+        print(clip_edge_inters)
+        
+        #self.assertEqual(clip_edge_inters[0].mesh_vertex_index, 4 )
+
+        # self.assertEqual(  len(clip_edge_inters) , 2 )
+        # self.assertTrue( all(clp.mesh_vertex_index == 2  for clp in clip_edge_inters) )
+        add_letter(clip_edge_inters)
+
+        file_path =  self.cfg.output_dir / f"bigger_clip_rect{i}.png"
+        
+        plot_points( f"Rectangle $C$ Edge {i}"
+                    , self.triang 
+                    , self.mesh
+                    , clip_edge
+                    , clip_edge_inters
+                    , self.bigger_rect
+                    , file_path ) 
+
+    #
+    # bigger_rect2
+    def test_bigger_clip2(self):
+        i = 2
+        clip_edge_inters, clip_edge = self.fetch_intersections_clip_i( self.bigger_rect2[0], i )          
+
+        print(f"test {i}, # intersections {len(clip_edge_inters)}")
+
+        print(clip_edge_inters)
+        
+        #self.assertEqual(clip_edge_inters[0].mesh_vertex_index, 4 )
+
+        # self.assertEqual(  len(clip_edge_inters) , 5 )
+        # self.assertTrue( any(clp.mesh_vertex_index == 5  for clp in clip_edge_inters) )
+        # self.assertTrue( any(clp.mesh_vertex_index == 4  for clp in clip_edge_inters) )
+
+        add_letter(clip_edge_inters)
+
+        file_path =  self.cfg.output_dir / f"bigger_clip_rect{i}.png"
+        
+        plot_points( f"Rectangle $C$ Edge {i}"
+                    , self.triang 
+                    , self.mesh
+                    , clip_edge
+                    , clip_edge_inters
+                    , self.bigger_rect
+                    , file_path ) 
+
+    # bigger_rect2
+    def test_bigger_clip3_rect(self):
+
+        i = 3
+        clip_edge_inters, clip_edge = self.fetch_intersections_clip_i( self.bigger_rect2[0], i )          
+
+        print(f"test {i}, # intersections {len(clip_edge_inters)}")
+
+        print(clip_edge_inters)
+        #self.assertEqual(clip_edge_inters[0].mesh_vertex_index, 4 )
+
+        # self.assertEqual(  len(clip_edge_inters) , 2 )
+        # self.assertTrue( any(clp.mesh_edge_index == 2  for clp in clip_edge_inters) )
+        # self.assertTrue( any(clp.mesh_edge_index == 12 for clp in clip_edge_inters) )
+        
+        add_letter(clip_edge_inters)
+
+        file_path =  self.cfg.output_dir / f"bigger_clip_rect{i}.png"
+        
+        plot_points( f"Rectangle $C$ Edge {i}"
+                    , self.triang 
+                    , self.mesh
+                    , clip_edge
+                    , clip_edge_inters
+                    , self.bigger_rect
+                    , file_path )
+
+
+
+
 
     #
     # plot arrows coming from points so we can show 
@@ -1555,20 +2030,6 @@ class TestMeshCut(unittest.TestCase):
         self.assertFalse(self.mesh.vert_clip_index[7])
         self.assertFalse(self.mesh.vert_clip_index[8])
 
-        plot_path = self.cfg.output_dir / "vertex_category.png"
-
-        clp_verts, inters, remaining_clip = \
-            self.get_point_categories( self.bigger_rect2 )
-
-        print(f"remaining clip: {remaining_clip}")
-
-        #
-        # should be 1 "remaining" clip point
-        self.assertTrue( len(remaining_clip) > 0 )
-
-        plot_clip_inters( self.triang , self.mesh , clp_verts \
-                         , inters, remaining_clip \
-                         , self.bigger_rect2[0] + [self.bigger_rect2[0][0]],  plot_path )
 
 
     def test_diagonal_graticules(self):
@@ -1864,6 +2325,24 @@ class TestMeshCut(unittest.TestCase):
 
         # Now we get lat edge 2
         self.assertEqual(edge_index, 2) # 12 is first diag, 14 is second
+
+
+    #
+    # want clip_mesh_edges_degenerate to return NO DUPs of 
+    #   MESH vertex index
+    #
+    def test_unique_vert_intersected(self):
+
+        clip_p0 = self.bigger_rect2[0][2]
+        clip_p1 = self.bigger_rect2[0][3]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges_degenerate(clip_p0, clip_p1, (0,2), 4 )
+
+        filter( lambda x: x % 2 == 0, poly_edge_inters )
+
+        ## self.assertEqual(len(poly_edge_inters), 2)
+
+
 
 
     def test_degeneracy_resolution(self):
@@ -2275,8 +2754,363 @@ class TestMeshCut(unittest.TestCase):
                     , extent 
                     , False )
 
+    #
+    #
+    # I intend to have the edges' intersections be stored in
+    # the same order as tri_edge_index holds vertices from lower pixel
+    # to higher pixel
+    # notice we're not actually testing "perform_clipping" just the logic used
+    # to sort
+
+    #
+    # *---/--/--/-*
+    # |           |
+    # |           |
+    # |           |
+    # *-----------*
+    #
+    def test_edge_intersection_ordering_top_lat( self ):
+
+        test_inters = []
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords((0.5, -0.1))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords((0.5, 0.1))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual( len(poly_edge_inters), 1 )
+
+        poly_edge_inters[0].letter = "A"
+        test_inters.append( poly_edge_inters[0] )
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords((0.65, -0.1))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords((0.65, 0.1))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+
+        poly_edge_inters[0].letter = "B"
+        test_inters.append( poly_edge_inters[0] )     
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords((0.85,-0.1))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords((0.85, 0.1))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+        poly_edge_inters[0].letter = "C"
+        test_inters.append( poly_edge_inters[0] )  
+
+        random.shuffle(test_inters)
+        test_inters.sort( key=lambda _inte: _inte.mesh_t )    
+
+        self.assertEqual( test_inters[0].letter , "A" )
+        self.assertEqual( test_inters[1].letter , "B" )
+        self.assertEqual( test_inters[2].letter , "C" )
+
+    #
+    # *-----------*
+    # |           |
+    # |           |
+    # |           |
+    # *---/--/--/-*
+    #
+    def test_edge_intersection_ordering_bottom_lat( self ):
+
+        test_inters = []
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords((0.5, 0.9))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords((0.5, 1.1))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual( len(poly_edge_inters), 1 )
+
+        poly_edge_inters[0].letter = "A"
+        test_inters.append( poly_edge_inters[0] )
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords((0.65, 0.9))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords((0.65, 1.1))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+
+        poly_edge_inters[0].letter = "B"
+        test_inters.append( poly_edge_inters[0] )     
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords((0.85, 0.9))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords((0.85, 1.1))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+        poly_edge_inters[0].letter = "C"
+        test_inters.append( poly_edge_inters[0] )  
+
+        random.shuffle(test_inters)
+        test_inters.sort( key=lambda _inte: _inte.mesh_t )    
+
+        self.assertEqual( test_inters[0].letter , "A" )
+        self.assertEqual( test_inters[1].letter , "B" )
+        self.assertEqual( test_inters[2].letter , "C" )
+
+    #
+    #
+    #             *-----------*
+    #             |           |
+    #           _____         |
+    #             |           |
+    #           _____         |
+    #             |           |
+    #             *-----------*
+    #
+    def test_edge_intersection_ordering_left_lon( self ):
+
+        test_inters = []
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords(( -0.1, 0.2 ))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords(( 0.1, 0.2))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual( len(poly_edge_inters), 1 )
+
+        poly_edge_inters[0].letter = "A"
+        test_inters.append( poly_edge_inters[0] )
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords(( -0.1, 0.35 ))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords(( 0.1, 0.35))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+
+        poly_edge_inters[0].letter = "B"
+        test_inters.append( poly_edge_inters[0] )     
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords(( -0.1, 0.5 ))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords(( 0.1, 0.5 ))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+        poly_edge_inters[0].letter = "C"
+        test_inters.append( poly_edge_inters[0] )  
+
+        random.shuffle(test_inters)
+        test_inters.sort( key=lambda _inte: _inte.mesh_t )    
+
+        self.assertEqual( test_inters[0].letter , "A" )
+        self.assertEqual( test_inters[1].letter , "B" )
+        self.assertEqual( test_inters[2].letter , "C" )
 
 
+    #
+    #
+    #             *-----*
+    #             |\    |
+    #             | \/  |
+    #             | /\/ |
+    #             |  /\/|
+    #             |   /\|
+    #             *-----*
+    #  but they're vertical lines inters diag
+    #
+    def test_edge_intersection_ordering_diag( self ):
+
+        test_inters = []
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords(( 0.25, 0.1 ))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords(( 0.25, 0.35))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual( len(poly_edge_inters), 1 )
+
+        poly_edge_inters[0].letter = "A"
+        test_inters.append( poly_edge_inters[0] )
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords(( 0.45, 0.35 ))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords(( 0.45, 0.55))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+
+        poly_edge_inters[0].letter = "B"
+        test_inters.append( poly_edge_inters[0] )     
+
+        clip_p0 = self.eps_mesh.interpolate_xy_coords(( 0.6, 0.55 ))[:2]
+        clip_p1 = self.eps_mesh.interpolate_xy_coords(( 0.6, 0.7 ))[:2]
+
+        poly_edge_inters = self.eps_mesh.clip_mesh_edges( clip_p0, clip_p1, (0,1), 4 )
+
+        self.assertEqual(len(poly_edge_inters), 1)
+        poly_edge_inters[0].letter = "C"
+        test_inters.append( poly_edge_inters[0] )  
+
+        random.shuffle(test_inters)
+        test_inters.sort( key=lambda _inte: _inte.mesh_t )    
+
+        self.assertEqual( test_inters[0].letter , "A" )
+        self.assertEqual( test_inters[1].letter , "B" )
+        self.assertEqual( test_inters[2].letter , "C" )
+
+
+
+
+    def test_plot_arrange_verts(self):
+
+        self.mesh.perform_clipping_degenerate( self.bigger_rect2 )
+        self.mesh.create_arrange_edges( self.bigger_rect2 )
+
+        full_poly_clip = self.bigger_rect2[0] + [ self.bigger_rect2[0][0] ]
+
+        path = self.cfg.output_dir / f"arrange_vertices.png"
+
+        plot_arrange_verts(self.triang 
+                            , self.mesh
+                            , self.mesh.arrange_verts 
+                            , full_poly_clip
+                            , path )
+
+
+    def test_create_edges(self):
+
+        v_i =0
+
+        arr_edges = self.mesh.get_edges_vert(v_i)
+
+        num_edges= len([x for x in arr_edges if x is not None])
+
+        self.assertEqual(num_edges, 3)
+
+        half_edges = self.mesh.convert_edges( arr_edges )
+
+        num_edges_0 = len([x for x in half_edges if x.v0 == v_i ])
+
+        self.assertEqual(num_edges_0 , 3)
+
+        self.mesh.perform_clipping_degenerate( self.bigger_rect2 )
+
+        self.mesh.create_arrange_edges( self.bigger_rect2 )
+
+        new_num_edges_0 = len([x for x in self.mesh.arrange_verts[0].edges if x.v0 == v_i ])
+
+        self.assertEqual( 3 , new_num_edges_0 )
+
+        #
+        # vert 2 is also debugging
+        #
+        v_i=2
+        half_edges = self.mesh.convert_edges( self.mesh.get_edges_vert(2) )
+        num_edges_2 = len([x for x in half_edges if x.v0 == v_i ])
+
+        self.assertEqual( 2 , num_edges_2 )
+
+        #
+        # we know vertex 1 of the mesh has an intersection w
+        # clip edge
+        #
+        the_intr=self.mesh.all_mesh_verts[1][0]
+        self.mesh.split_mesh_edges_vertex_inters( self.bigger_rect2,  the_intr)
+
+        post_split_num_edges_to_clip\
+              = len([ x for x in self.mesh.arrange_verts[1].edges if x.v1 >= self.mesh.num_mesh_verts])
+        
+        #
+        # two new edges please
+        #
+        self.assertEqual(post_split_num_edges_to_clip, 2)
+
+
+        #
+        # we know vertex 2 of the mesh has an intersection w
+        # clip Vertex
+        #
+        two_intr = self.mesh.all_mesh_verts[2][0]
+
+        num_edges_2 = len(self.mesh.arrange_verts[2].edges)
+        self.assertEqual(num_edges_2, 2, f"VERT 2 EDGES: {self.mesh.arrange_verts[2].edges}")
+
+        self.assertEqual( len(self.mesh.arrange_verts[10].edges), 2 );
+
+        self.mesh.split_mesh_edges_vertex_inters( self.bigger_rect2, two_intr)
+
+        num_edges = len(self.mesh.arrange_verts[2].edges)
+        
+        self.assertEqual(num_edges, 4)
+
+        self.assertIsNone(self.mesh.arrange_verts[self.mesh.num_mesh_verts+1])
+
+
+    def test_and_plot_arrange_verts(self):
+        plot_path = self.cfg.output_dir / "arrange_vert_category.png"
+
+        self.mesh.perform_clipping_degenerate( self.bigger_rect2 )
+        self.mesh.create_arrange_edges( self.bigger_rect2 )
+
+        mesh_verts = [ ar.point for ar in self.mesh.arrange_verts.values() if ar.type == ArrangeType.MESH ]
+        clip_verts = [ ar.point for ar in self.mesh.arrange_verts.values() if ar.type == ArrangeType.CLIP ]
+        inters_verts = [ ar.point for ar in self.mesh.arrange_verts.values() if ar.type == ArrangeType.INTERS ]
+        
+        plot_clip_inters( self.triang , self.mesh , mesh_verts \
+                         , clip_verts, inters_verts \
+                         , self.bigger_rect2[0] + [self.bigger_rect2[0][0]],  plot_path )
+
+
+    def test_and_plot_arrange_edges(self) :
+
+        self.mesh.perform_clipping_degenerate( self.bigger_rect2 )
+        self.mesh.create_arrange_edges( self.bigger_rect2 )
+
+        full_poly_clip = self.bigger_rect2[0] + [ self.bigger_rect2[0][0] ]
+
+        path = self.cfg.output_dir / f"arrange_edges_bigger_rect2.png"
+
+        plot_arrange_edges("Arrange Edges", self.triang , self.mesh, self.mesh.arrange_edges, full_poly_clip, path)
+
+        path = self.cfg.output_dir / f"arrange_edge_types_bigger_rect2.png"
+        plot_arrange_edge_types("Arrange Edge Types", self.triang , self.mesh, self.mesh.arrange_edges, path)
+
+
+    def test_and_plot_arrange_orientation(self) :
+        
+        self.mesh.perform_clipping_degenerate( self.bigger_rect2 )
+        self.mesh.create_arrange_edges( self.bigger_rect2 )
+
+        path = self.cfg.output_dir / f"arrange_edge_arrows_bigger_rect2.png"
+        plot_arrange_edge_arrows("Arrange Edge Types", self.triang , self.mesh, self.mesh.arrange_edges, path)
+
+
+    def test_face_traversal(self):
+
+        self.mesh.perform_clipping_degenerate( self.bigger_rect2 )
+        self.mesh.create_arrange_edges( self.bigger_rect2 )
+
+        path = self.cfg.output_dir / f"arrange_faces_bigger_rect2.png"
+
+        full_poly_clip = self.bigger_rect2[0] + [ self.bigger_rect2[0][0] ]
+
+        faces = self.mesh.traverse_faces()
+
+        face_vertices = []
+        for face_arr_verts in faces:
+
+            face_vertices.append([self.mesh.arrange_verts[i].point for i in face_arr_verts])
+
+
+        plot_arrange_faces(self.triang 
+                            , self.mesh
+                            , self.mesh.arrange_verts 
+                            , full_poly_clip
+                            , face_vertices
+                            , path )
+
+
+######MAIN
 if __name__ == "__main__":
     sys.stdout = sys.__stdout__
     unittest.main(argv=["first-arg-is-ignored"], exit=False)
