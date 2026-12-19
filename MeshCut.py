@@ -6,14 +6,22 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.tri as mtri
 from matplotlib.patches import Polygon
+from matplotlib.patches import FancyArrowPatch
 from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 from pyglm import glm
 from collections import defaultdict
 from affine import Affine
 from MeshComponent import MeshComponent, Triangle
+from collections import Counter
+import time
+
+from RoadBuild import *
 
 from typing import Optional, Tuple
 import math
+from itertools import groupby
+import csv
 
 from MeshComponentCreator import MeshComponentCreator
 from dataclasses import dataclass, field
@@ -25,7 +33,6 @@ from collections import deque
 
 
 def raster_extent(transform, width, height, col_offset=0, row_offset=0):
-    
     corners = [
         # corners in pixel space, shifted by offsets
         (col_offset,         row_offset),
@@ -833,9 +840,6 @@ class MeshCut:
         print(f"floored pixel: {(inter_pix_x, inter_pix_y)}")
 
         print(f"post border containment: {(inter_pix_x, inter_pix_y)}")
-
-        
-
         #
         # check for degenerate case!
         #
@@ -861,8 +865,60 @@ class MeshCut:
         else:
             return edge_index
 
+
     #
-    # keeping around for test purposes!
+    # for 2 arrange edges within a face (shouldn't be mesh edge)
+    #
+    # returns None for no intersections
+    # returns ArrangeVert
+    def find_arrange_edge_inters(self, arr_edge1, arr_edge2):
+
+        arr_p0 = self.arrange_verts[ arr_edge1.v0 ]
+        arr_p1 = self.arrange_verts[ arr_edge1.v1 ]
+        arr_q0 = self.arrange_verts[ arr_edge2.v0 ]
+        arr_q1 = self.arrange_verts[ arr_edge2.v1 ]
+
+        p0_glm = glm.vec2(arr_p0.point)
+        p1_glm = glm.vec2(arr_p1.point)
+
+        q0_glm = glm.vec2(arr_q0.point)
+        q1_glm = glm.vec2(arr_q1.point)
+
+        edge1_dir = p1_glm - p0_glm;
+        edge2_dir = q1_glm - q0_glm;
+    
+        denominator = self.cross_2D(edge1_dir, edge2_dir)
+        print(f"clip graticule determinant: {denominator}")
+
+        eps = 1e-9
+
+        #
+        # they're paralell
+        #
+        if abs(denominator) <= eps:
+            return None, None, None
+
+        else:
+
+            rel_dir = p0_glm - q0_glm
+
+            edge1_t = self.cross_2D(rel_dir, edge2_dir) / denominator
+            edge2_t = self.cross_2D(rel_dir, edge1_dir) / denominator
+
+            #
+            # when t vals are 0 means along mesh edge! 
+            #   this should already be accounted for
+            #
+            if (0 < edge1_t < 1.0 and\
+                 0 < edge2_t < 1.0 ):
+
+                intersection = tuple(p0_glm + edge1_t * edge1_dir)
+                return intersection, edge1_t, edge2_t
+
+            else:
+                return None;
+    #
+    # how we slice a graticule by a clip edge
     #
     def get_intersection_degenerate(self, 
                             graticule: Graticule
@@ -896,7 +952,6 @@ class MeshCut:
         # u is parameter for how along mesh edge we are but notice
         # we're slicing entire GRATICULES with this method so we 
         # need to find intersection first
-
         degenerate = False
 
         #
@@ -978,7 +1033,9 @@ class MeshCut:
             else:
                 return None
 
-        new_eps = np.spacing( np.float32(intersection[0]) )
+        edge_length = glm.length(edge1_glm - edge0_glm);
+
+        new_eps = abs(np.spacing(np.float32(intersection[0]))) / edge_length;
 
         orig_intersection = intersection
 
@@ -994,9 +1051,12 @@ class MeshCut:
             mesh_vertex_index = None
             mesh_feature = FeatureType.EDGE
 
+
         if clip_t <= new_eps:
+            print(f"CLIP T: {clip_t}, LESS THAN {new_eps}")
             clip_feature = FeatureType.VERTEX
         elif clip_t >= 1.0 - new_eps:
+            print(f"CLIP T: {clip_t}, GR8R THAN {1.0 - new_eps}")
             clip_feature = FeatureType.VERTEX
             poly_id = (poly_id[0], (poly_id[1]+1)%poly_num_points)
         else:
@@ -1382,8 +1442,10 @@ class MeshCut:
                                            , _e0, _e1
                                            , polygon_id, num_clip_points, seen_verts)
 
+            #
+            # seen verts so same vert not registered diff graticule
+            #
 
-            #_inter.clip_poly_id = polygon_id
             if _inter is not None:
                 if _inter.mesh_feature == FeatureType.VERTEX:
                     seen_verts.add(_inter.mesh_vertex_index)
@@ -1452,6 +1514,7 @@ class MeshCut:
 
             print(f"checking {GraticuleType.DIAG.name} {x1, y1} to {x2, y2}")
             graticule = Graticule( GraticuleType.DIAG , (int(x1),int(y1)) , (int(x2),int(y2)) )
+            
             _inter = self.get_intersection_degenerate(graticule, _p0, _p1\
                                            , _e0, _e1
                                            , polygon_id, num_clip_points, seen_verts )
@@ -1925,133 +1988,14 @@ class MeshCut:
 
                 #tri_edges_dict[tri_index_0]["edges"][edge_index]["bool"] = clip_verts
 
-    # ~void
-    # due to the merging of clip edges into mesh edges
-    # have to make sure edge is unique before adding
-    def upsert_edge(self, curr_vert, connected_vert ):
-
-            for _poss_dup_edge in self.arrange_verts[curr_vert].edges:
-                if _poss_dup_edge.v1 == connected_vert:
-                    return
-            else:
-                edge = ArrangeEdge(curr_vert
-                        , connected_vert
-                        , curr_vert , 2 )
-                self.arrange_verts[curr_vert].edges.append(edge)
-
-
-    #
-    # intersections refers to all the intersections for a particular
-    # MESH vertex or MESH edge
-    #
-    def split_mesh_edges_vertex_inters(self, poly_clip_list, _inter):
-
-        assert _inter.mesh_vertex_index is not None
-        assert _inter.mesh_feature == FeatureType.VERTEX
-
-        arrange_vert = _inter.mesh_vertex_index # notice no translation!
-        poly_index, poly_edge = _inter.clip_poly_id
-
-        poly = poly_clip_list[poly_index]
-
-        n = len(poly)
-
-        #
-        # if it's a clip edge need to add the 
-        # edges to mesh. we'll deal with the not correct clip edges later
-        if _inter.clip_feature == FeatureType.EDGE:
-
-            curr_clip_point = poly_edge
-            next_clip_point = (poly_edge + 1) % n 
-
-            # these clip indices have to be "translated"
-            curr_clip_point_trns = curr_clip_point + self.num_mesh_verts
-            next_clip_point_trns = next_clip_point + self.num_mesh_verts
-
-            # have either these clips been "merged"?
-            curr_clip_merge_indx = self.arrange_verts[curr_clip_point_trns].merged_to
-            next_clip_merge_indx = self.arrange_verts[next_clip_point_trns].merged_to
-            
-            curr_clip_point_trns = curr_clip_merge_indx \
-                if curr_clip_merge_indx is not None else curr_clip_point_trns
-
-            next_clip_point_trns = next_clip_merge_indx \
-                if next_clip_merge_indx is not None else next_clip_point_trns
-
-            # edge_0 = ArrangeEdge(arrange_vert
-            #                         , curr_clip_point_trns
-            #                         , arrange_vert, 2)
-            # edge_1 = ArrangeEdge(arrange_vert
-            #                     , next_clip_point_trns
-            #                     , arrange_vert, 2)
-            # print(f"appending edges to MESH vert {arrange_vert}: {edge_0}, {edge_1}")
-            # self.arrange_verts[arrange_vert].edges.append(edge_0)
-            # self.arrange_verts[arrange_vert].edges.append(edge_1)
-
-            self.upsert_edge( arrange_vert, curr_clip_point_trns  )
-            self.upsert_edge( arrange_vert, next_clip_point_trns  )
-
-
-            #self.add_
-
-            #
-            # the clip vertices that are getting appended to mesh vert 
-            # also needs to refer to vert but due to merging it might
-            # be duplicate
-
-            self.upsert_edge( curr_clip_point_trns, arrange_vert  )
-            self.upsert_edge( next_clip_point_trns, arrange_vert  )
-
-        #
-        #
-        # if it's a clip vertex we gotta merge the vertex down to mesh
-        # involving separate method
-        #
-        else:
-            assert _inter.clip_feature == FeatureType.VERTEX
-            assert _inter.mesh_vertex_index is not None
-
-            clip_vertex_index = _inter.clip_poly_id[1]
-            # prev_clip_point = poly[(poly_edge + n - 1) % n] 
-            # curr_clip_point = poly[poly_edge]
-            # next_clip_point = poly[(poly_edge + 1) % n]  
-
-            print(f"Merging CLIP INDEX: {clip_vertex_index} DOWN TO MESH INDEX: {arrange_vert}")
-
-            # 
-            # we gotta merge the clip down to the mesh vertex index
-            #
-            #
-            self.replace_arrange_clip_vert( clip_vertex_index, arrange_vert )
-
-            #
-            # 
-            #
-            prev_clip_point = (poly_edge + n - 1) % n
-            next_clip_point = (poly_edge + 1) % n 
-
-            #
-            # do we have to do same upsert logic here?
-            #
-
-            # these clip indices have to be "translated"
-            # edge_0 = ArrangeEdge(arrange_vert
-            #                         , prev_clip_point + self.num_mesh_verts
-            #                         , arrange_vert, 2)
-            # edge_1 = ArrangeEdge(arrange_vert
-            #                     , next_clip_point  + self.num_mesh_verts
-            #                     , arrange_vert, 2)
-            
-            # print(f"appending edges to MESH vert {arrange_vert}: {edge_0}, {edge_1}")
-            # self.arrange_verts[arrange_vert].edges.append(edge_0)
-            # self.arrange_verts[arrange_vert].edges.append(edge_1)
-
-            self.upsert_edge( arrange_vert, prev_clip_point + self.num_mesh_verts )
-            self.upsert_edge( arrange_vert, next_clip_point  + self.num_mesh_verts )
-
-
-
+ 
             #self.arrange_verts[arrange_vert]
+
+    def is_mesh_vert(self, i):
+        if i >= self.num_mesh_verts:
+            return False
+        else:
+            return True
 
 
     # def get_edges_arrange_vert(self, arrange_vert):
@@ -2074,106 +2018,238 @@ class MeshCut:
 
         self.arrange_edges = []
 
-        self.num_clip_verts = len( poly_clip_list[0] )
-
+        self.num_clip_verts = sum(len(cliplist) for cliplist in poly_clip_list)
 
         #
         # STEP 1 - VERTEX MERGING _&_ Mesh Arrange Vert Creation
         #
         for v_i in range( self.num_mesh_verts ):
 
-            if v_i in self.all_mesh_verts:
-                _inter = self.all_mesh_verts[v_i][0]
+            #member_set = set([-1]) # always has mesh (-1)
 
-                self.all_mesh_verts[v_i][0].arrange_index = v_i
-                arrange_typ = ArrangeType.INTERS
+
+            #
+            # is it intersected?
+            if v_i in self.all_mesh_verts:
+
+                #
+                # all_mesh_verts is double nested now (good?)
+                _inters = [item for sublist in self.all_mesh_verts[v_i].values() for item in sublist]
+
+                #print(f"INTERS: { _inters}")
+
+                for _intr in _inters:
+                    print(_intr);
+                    self.all_mesh_verts[v_i][ _intr.clip_poly_id[0] ][0].arrange_index = v_i
+                    clip_poly_i = _intr.clip_poly_id[0]
+                    #member_set.add(clip_poly_i)
+                #arrange_typ = ArrangeType.INTERS
+
+                # self_intersect_dict = {k: v > 1 for k,v in member_size_dict}
+                
+
             else:
-                _inter = None
-                arrange_typ = ArrangeType.MESH
+                _inters = []
+                #arrange_typ = ArrangeType.MESH
+
+            #member_size_dict = Counter( mem.clip_poly_id[0] for mem in  _inters )
+            #member_size_dict[-1]+=1
 
             # point tup dawG
             point_tup = self.get_point(v_i)[:2]
 
-            self.arrange_verts[v_i] = ArrangeVert(v_i, [], point_tup, arrange_typ, _inter)
+            self.arrange_verts[v_i] = ArrangeVert(v_i, [], point_tup, _inters)
+            #self.arrange_verts[v_i].member_counter = member_size_dict
 
+            #
             # merge clip vertex down to mesh vertex
-            if _inter is not None and\
-                _inter.clip_feature == FeatureType.VERTEX:
+            # 
+            for _inter in _inters:
+                if _inter.clip_feature == FeatureType.VERTEX:
 
-                assert _inter.mesh_vertex_index is not None
-                poly_index, poly_edge = _inter.clip_poly_id
-                poly = poly_clip_list[poly_index]
+                    assert _inter.mesh_vertex_index is not None
+                    poly_index , poly_edge = _inter.clip_poly_id
+                    poly = poly_clip_list[ poly_index ]
 
-                trans_clip_index = self.num_mesh_verts + poly_edge
+                    assert poly_index >= 0 , _inter
 
-                #
-                # nuc'ing it
-                # an ARRANGEVERT list of ArrangeEdge (poss. empty)
-                # gets "merged_to" attr updated
-                #
-                self.arrange_verts[trans_clip_index].merged_to = v_i
+                    # translate the number of 
+                    trans_clip_index =\
+                        self.convert_arrange_vert_index( poly_clip_list, _inter.clip_poly_id )
+                    
+                        #trans_clip_index = self.num_mesh_verts + poly_edge
+
+                    #
+                    # nuc'ing it
+                    # an ARRANGEVERT list of ArrangeEdge (poss. empty)
+                    # gets "merged_to" attr updated
+                    #
+                    print( f"setting arrange vert: {trans_clip_index} MERGED TO {v_i}" )
+                    self.arrange_verts[trans_clip_index].merged_to = v_i
+
+                    self.arrange_verts[v_i].member_set.add(poly_index)
 
 
         #
         # STEP 2 - add Clip vertices that have not yet been 
         #          "merged down"
-        for clip_i, clip_point in enumerate( poly_clip_list[0] ):
+        for poly_index, poly in enumerate( poly_clip_list ):
 
-            point_tup = poly_clip_list[0][clip_i]
+            poly_half_length = len(poly) / 2
 
-            trans_clip_index = self.num_mesh_verts + clip_i
+            for clip_i, clip_point in enumerate( poly ):
 
-            #
-            # means already been merged down
-            if trans_clip_index in self.arrange_verts:
-                assert self.arrange_verts[trans_clip_index].merged_to is not None
-                arr_vert = self.arrange_verts[trans_clip_index]
-                arr_vert.point = point_tup
+                poly_id = poly_index; 
 
-            else:
-                arr_vert = ArrangeVert(trans_clip_index, [], point_tup, ArrangeType.CLIP)
+                point_tup = poly_clip_list[poly_index][clip_i]
 
+                trans_clip_index =\
+                    self.convert_arrange_vert_index( poly_clip_list, (poly_id, clip_i) )
 
-            #
-            # ugh maybe I should rip out (poly_id, poly_edge)
-            # assign clip verts an arrange index if they have not
-            # yet been merged to a mesh vertex
-            if (0, clip_i) in self.all_clip_verts and\
-                self.all_clip_verts[(0, clip_i)][0].arrange_index is None:
+                print(f"POLY: {poly_id}, CLIP: {clip_i} , translated: {trans_clip_index}")
 
-                arr_vert.inter = self.all_clip_verts[(0, clip_i)][0]
-                #assert self.all_clip_verts[(0, clip_i)][0].arrange_index is None,\
-                #    f"already assigned inters: {self.all_clip_verts[(0, clip_i)][0]}"
-                self.all_clip_verts[(0, clip_i)][0].arrange_index = trans_clip_index
+                #
+                # means already been merged down
+                if trans_clip_index in self.arrange_verts:
 
-            self.arrange_verts[trans_clip_index] = arr_vert
+                    print(f"Already represented by mesh verts!")
+                    merged_to_indx = self.arrange_verts[trans_clip_index].merged_to
+                    assert merged_to_indx is not None
+                    # arr_vert = self.arrange_verts[merged_to_indx]
+                    
+                    arr_vert = self.arrange_verts[trans_clip_index]
+                    arr_vert.index = trans_clip_index
 
+                else:
+                    arr_vert = ArrangeVert(trans_clip_index, [], point_tup);
+                    arr_vert.member_counter[poly_id]+=1;
+                    #
+                    # ugh maybe I should rip out (poly_id, poly_edge)
+                    # assign clip verts an arrange index if they have not
+                    # yet been merged to a mesh vertex
+                    if (poly_id, clip_i) in self.all_clip_verts and\
+                        self.all_clip_verts[(poly_id, clip_i)][0].arrange_index is None:
+
+                        arr_vert.inters.append( self.all_clip_verts[(poly_id, clip_i)][0] )
+
+                        #
+                        # need to add mesh only?
+                        arr_vert.member_counter[-1]+=1;
+
+                        #
+                        # this will only be 
+                        # 
+                        for inter in arr_vert.inters:
+                            assert inter.mesh_feature is not None;
+                        
+                        self.all_clip_verts[(poly_id, clip_i)][0].arrange_index = trans_clip_index
+
+                '''
+                if clip_i >= poly_half_length:
+                    center_index = int(poly_half_length - 1 - (clip_i % poly_half_length) + poly_half_length);
+                else:
+                    center_index = clip_i
+                '''
+                center_index = clip_i
+                arr_vert.orig_poly_index[poly_index] = center_index
+
+                print(f"Creating CLIP Arrange Vert #: {trans_clip_index}")
+                print(f"merged to? { arr_vert.merged_to }")
+                self.arrange_verts[trans_clip_index] = arr_vert
+
+        
         #
         # create Edge-to-Edge arrange vertices
+        # 
+        # WE USED TO ITERATE OVER all_clip_edges BUT I THINK IN ORDER TO
+        # capture intersections on edges need to 
         #
         addtl_arrange_index = 0
-        for i, _inters in self.all_clip_edges.items():
+        for i, _inters in self.all_mesh_edges.items():
 
-            for _inter in _inters:
+            #
+            # these are already sorted by mesh_t, neccessary for groupby
+            #
+            for t_mesh_val, group in groupby(_inters, key=lambda _intr:  _intr.mesh_t):
 
-                if _inter.mesh_feature == FeatureType.EDGE and\
-                    _inter.clip_feature == FeatureType.EDGE:
+                arrange_index = addtl_arrange_index + self.num_clip_verts + self.num_mesh_verts
+                
+                #
+                # all inters for single t value
+                #
+                _t_inters = list(group)
 
-                    arrange_index = addtl_arrange_index + self.num_clip_verts + self.num_mesh_verts
-                    point_tup = _inter.point
-                    arr_vert = ArrangeVert(arrange_index , [] , point_tup, ArrangeType.INTERS, _inter)
+                # 
+                # if there are 2 intersections of same clip_poly on an 
+                # mesh EDGE then its self intersecting
+                member_size_dict = Counter(mem.clip_poly_id[0] for mem in  _t_inters)
+                member_size_dict[-1]+=1
+                
+                #self_intersect_dict = {k: v > 1 for k,v in member_size_dict}
+
+                # member_set = set([mem.clip_poly_id[0] for mem in _t_inters ])
+                # member_set.add(-1)
+                #
+
+                #self_intersect_dict[-1] = False
+                point_tup =  _t_inters[0].point
+                arr_vert = ArrangeVert(arrange_index , [] , point_tup, _t_inters)
+                #arr_vert.member_counter = member_size_dict
+                #
+                # for inter in _t_inters:
+                #     clp_id = inter.clip_poly_id[0]+1
+                #     member_set.add(clp_id)
+
+                if len(_t_inters) > 0:
+                    print(f"More than one Mesh edge intersection for t-val: {t_mesh_val}!")    
+
+
+                #
+                #
+                # If ALL the clip intersections are Edges we create new index
+                #
+                if all(_intr.clip_feature == FeatureType.EDGE for _intr in _t_inters):
+
                     self.arrange_verts[arrange_index] = arr_vert
 
-                    print(f"Setting Arrange Index of CLIP INTERS: {_inter.clip_poly_id} {_inter.clip_poly_order} = {arrange_index}")
-                    print(f"len of that clip edge inters: {len(self.all_clip_edges[ _inter.clip_poly_id ])}")
+                    #print(f"Setting Arrange Index of CLIP INTERS: {_inter.clip_poly_id} {_inter.clip_poly_order} = {arrange_index}")
+                    #print(f"len of that clip edge inters: {len(self.all_clip_edges[ _inter.clip_poly_id ])}")
+                    
                     #
                     # need to be able to reference from intersection
-                    self.all_clip_edges[ _inter.clip_poly_id ][ _inter.clip_poly_order ].arrange_index\
+                    for _intr in _t_inters:
+                        print(f"interception: { _intr.clip_poly_id , _intr.clip_poly_order}")
+                        self.all_clip_edges[ _intr.clip_poly_id ][ _intr.clip_poly_order ].arrange_index\
                         = arrange_index
 
                     addtl_arrange_index+=1
-        #return []
 
+                else:
+                    vert_inters = [_intr for _intr in _t_inters if _intr.clip_feature == FeatureType.VERTEX]
+
+                    assert len(vert_inters) > 0
+                    #
+                    # sort by the polygon ID
+                    sorted_vert_inters = sorted(vert_inters, key=lambda x: x.clip_poly_id[0])
+
+                    chosen_clip_vert = sorted_vert_inters[0]
+
+                    trans_clip_index =\
+                        self.convert_arrange_vert_index( poly_clip_list, chosen_clip_vert.clip_poly_id )
+
+                    #
+                    # there are multiple clip vertices coincident on mesh edge so 
+                    # we have the "merge" them
+                    for other_vert_inter in sorted_vert_inters[1:]:
+                        merge_clip_index =\
+                            self.convert_arrange_vert_index( poly_clip_list, other_vert_inter.clip_poly_id )
+
+                        self.arrange_verts[merge_clip_index].merged_to = trans_clip_index
+                        self.arrange_verts[trans_clip_index].inters = vert_inters
+
+        print("PRE-CREATE ARRANGE EDGES!")
+
+        return []
         #
         # for every intersection we now need to create unique! edges
         # we need to know for any edges of type CLIP or INTERS
@@ -2325,85 +2401,1438 @@ class MeshCut:
                 return _half_edge
         
         raise ValueError(f"half-edge with v1 {v1} in among vert {v0}")
-            
 
-    
-    def traverse_single_face(self, orig_vert_index, curr_half_edge, edge_queue ):
+    #
+    # create 2 default dicts for face and edge owners
+    # of ArrangeEdges
+    #
+    def create_face_edge_owner_dicts( self,
+                                      face_owners: defaultdict ,
+                                      edge_owners: defaultdict ,
+                                      arrange_entities: list[ArrangeEntity] ):
 
-        face_vert_indices = []
+        #
+        # first pass - don't add the "single vert"
+        # edge intersections
+        for arr_ent in arrange_entities:
+
+            if arr_ent.v0 is not None and arr_ent.v1 is not None:
+
+                if arr_ent.mesh_edge_owner is not None:
+                    assert arr_ent.mesh_face_owner is None
+                    edge_owners[arr_ent.mesh_edge_owner].append( arr_ent )
+                
+                if arr_ent.mesh_face_owner is not None:
+                    assert arr_ent.mesh_edge_owner is None
+                    face_owners[arr_ent.mesh_face_owner].append( arr_ent )
+
+        #
+        # second pass, only add those "single vert" entities
+        # that are not already represented in the 
+        for arr_ent in arrange_entities:
+
+            if arr_ent.v0 is None or arr_ent.v1 is None:
+
+                # 
+                # i actually think it'd always be v0..
+                existing_arr_vert = arr_ent.v0 if arr_ent.v0 is not None else arr_ent.v1;
+
+                pre_existing_ents = edge_owners[arr_ent.mesh_edge_owner]
+
+                dup_arr_verts = [ent for ent in pre_existing_ents if ent.v0 == existing_arr_vert or ent.v1 == existing_arr_vert]
+
+                print(f"\tarr edge: {arr_ent} DUP? {dup_arr_verts}")
+                #
+                #
+                # only add if not represented!
+                #
+                if not dup_arr_verts:
+                    edge_owners[arr_ent.mesh_edge_owner].append(arr_ent)
+
+        #return edge_owners, face_owners
+
+    # 
+    #
+    #
+    #
+    def create_volumetric_inters(self, point ):
+
+        print(f"MAKING A NEW CLIP TYPE")
+        arrange_vert_indx = len(arrange_vert_indx)
+        arr_vert = ArrangeVert(arrange_vert_indx, [], ArrangeType.CLIP_OVERLAP, point)
+
+        self.arrange_verts[arrange_vert_indx] = arr_vert
+
+    '''
+    # def find_remaining_arrange(self,  mesh_edge_owners1 , mesh_edge_owners2):
         
+    #     remaining_arrange = []
+    #     for i in range( len(self.tri_edge_index) ):
+    #         if i not in mesh_edge_owners1 and i not in mesh_edge_owners2:
+    #             remaining_arrange.extend( self.get_all_mesh_arrange(i) );
+
+    #     return remaining_arrange;
+    '''
+
+    def find_remaining_arrange( self, *mesh_edge_owners):
+
+        all_mesh_edges_indices = {key for d in mesh_edge_owners for key in d}
+
+        remaining_arr_edges = []
+        for i in range( len(self.tri_edge_index) ):
+
+            # 
+            # doesn't have any intersection!
+            if i not in all_mesh_edges_indices:
+                v0,v1 = self.tri_edge_index[i]
+
+                arr_edge = ArrangeEdge( v0, v1, {-1: None} );
+                
+                remaining_arr_edges.append(arr_edge);
+                
+        return remaining_arr_edges;
+    #
+    #
+    #
+    def get_edge_member_set_two_verts(self, v0, v1):
+        return self.arrange_verts[v0].member_set.intersection(self.arrange_verts[v1].member_set)
+
+
+    #
+    # this method creates new ArrangeEdges and adds to ArrangeVert index 
+    # if there aren't intersections then just returns original ArrangeEdges
+    #
+    '''
+    def find_arrange_face_intersects(self , mesh_face_owners1 , mesh_face_owners2 ):
+
+        #
+        #
+        all_mesh_face_indices = mesh_face_owners1.keys() | mesh_face_owners2.keys()
+
+        #
+        # for every face
+        #
+        final_edges = []
+        for face_indi in all_mesh_face_indices:
+
+            print(f"FACE {face_indi}")
+            edges1 = mesh_face_owners1.get(face_indi, [])
+            edges2 = mesh_face_owners2.get(face_indi, [])
+
+            #
+            # for each edge we need to know the parameterized intersections!
+            #
+            edges1_splits = { i: [] for i in range(len(edges1)) }
+
+            edges2_splits = { j: [] for j in range(len(edges2)) }
+
+            #
+            #
+            # Gotta create a new ArrangeVert for all of these!
+            for i, e_1 in enumerate(edges1):
+                for j,  e_2 in enumerate(edges2):
+
+                    inter, e1_t, e2_t = self.find_arrange_edge_inters( e_1, e_2)
+                    if inter is not None:
+                        vertid = self.create_volumetric_inters( tuple(inter) )
+                        edges1_splits[i].append( (e1_t , vertid) )
+                        edges2_splits[j].append( (e2_t , vertid) )
+
+            print(edges1_splits)
+            print(edges2_splits)
+
+            for i, e_1 in enumerate(edges1):
+                new_edges = self.split_edge(e_1 , edges1_splits[i])
+                print(f"NEW EDGES1: {new_edges}") 
+                final_edges.extend( new_edges )
+            
+            for j, e_2 in enumerate(edges2):
+                new_edges = self.split_edge(e_2 , edges2_splits[j])
+                print(f"NEW EDGES2: {new_edges}")
+                final_edges.extend( new_edges ) 
+
+        return final_edges
+    '''
+    
+ 
+
+    def get_t_val_arr_vert(self, arr_index , edge_index ):
+
+        arr_vert = self.arrange_verts[arr_index]   
+
+        #
+        #
+        # have to handle mesh vert carefully , some intersections
+        # might be 1.0, some 0.0 ...
+        #
+        #print(f"GETTING T VAL: {arr_index}")
+
+        if arr_index < self.num_mesh_verts:
+            v0, v1 = self.tri_edge_index[edge_index]
+            if arr_index == v0:
+                return 0.0
+            else:            
+                assert(arr_index == v1)
+                return 1.0
+        #
+        # umm we get the first intersection t value?
+        return arr_vert.inters[0].mesh_t         
+    
+
+    #
+    # for a single mesh edge merge all the mesh entities
+    # to product mesh arrangement edges
+    #
+    def merge_mesh_edge_entities( self, mesh_edge_index, mesh_entities ):
+
+        ordered_ents = []
+
+        #
+        # the mesh entities represent the same thing as out other class needs re-factoring!
+        # 
+        # we construct (<t value>, <arr vert index>, <poly id>, <Collinear?> , <First Vert?>)
+        # last one we assume the entities are ordered CCW and can be "None"
+
+        for i, ent in enumerate(mesh_entities):
+
+            t_val_v0 = self.get_t_val_arr_vert( ent.v0 , mesh_edge_index);
+
+            curr_ccw = False
+
+            if ent.v1 is None:
+                collinear = False
+
+            else:
+                collinear = True  
+                print(f"mesh_edge_index: {mesh_edge_index} for entity: {ent.v1}")
+                print(f"Entity: {ent}");
+                t_val_v1 = self.get_t_val_arr_vert( ent.v1 , mesh_edge_index)
+                #ordered_ents.append((t_val_v1, i, ent.poly_id, collinear))  
+                # 
+
+                if t_val_v1 < t_val_v0: # reverse
+                    curr_ccw = not ent.ccw
+                else:
+                    curr_ccw = ent.ccw
+
+                ordered_ents.append((t_val_v1, ent.v1, ent.poly_id, collinear, curr_ccw))              
+
+            #ordered_ents.append((t_val_v0, i, ent.poly_id, collinear))
+            ordered_ents.append((t_val_v0, ent.v0, ent.poly_id, collinear, not curr_ccw))
+            
+        ordered_ents = sorted(ordered_ents)
+        print(f"Ordered entities0: {ordered_ents}");
+        # if ordered_ents[0][0] != 0.0 or ordered_ents[0][-1] != 1.0:
+        #     #
+        #     # maps directly to arrange vertex index!
+        #     mesh_v0, mesh_v1 = self.tri_edge_index[mesh_edge_index]
+        #     print()
+        #     if ordered_ents[0][0] != 0.0:
+
+        #         entry = (0.0, mesh_v0, -1, True)
+        #         # prepend
+        #         ordered_ents.insert(0, entry) 
+
+        #     if ordered_ents[-1][0] != 1.0:
+        #         entry = (1.0, mesh_v1, -1, True)
+        #         ordered_ents.append( entry )
+
+        #
+        # I think we always add the mesh edge in
+        #
+        mesh_v0, mesh_v1 = self.tri_edge_index[mesh_edge_index]
+
+        # 
+        # 
+        v0_entry = (0.0, mesh_v0, -1, True, True)
+        ordered_ents.insert(0, v0_entry)
+        
+        v1_entry = (1.0, mesh_v1, -1, True, None)
+        ordered_ents.append( v1_entry )
+
+        print(f"Ordered entities1: {ordered_ents}");
+
+        #
+        # since we sorted already these groups should be sorted
+        #
+        grouped_ordered_ents = groupby(ordered_ents, key=lambda _ent:  _ent[0])
+
+        ## grouped_ordered_ents_list = list(grouped_ordered_ents)
+
+        grouped_ents_list = [list(v) for k, v in grouped_ordered_ents]
+        #return grouped_ents_dict;
+        
+        edge_dict = defaultdict(lambda: False)
+        ccw_dict = defaultdict(lambda: False)
+
+        arr_edges = []
+        for i in range( len( grouped_ents_list ) - 1 ):
+
+            curr_entities = grouped_ents_list[i]
+            
+            for entity in curr_entities:
+                v0 = entity[1]
+                curr_poly_id = entity[2]
+                curr_collinear = entity[3]
+                
+                #
+                # if the entity is CCW it's first
+                # vert will be first
+                curr_ccw = entity[4]
+
+                edge_dict[curr_poly_id] = not edge_dict[curr_poly_id]
+                ccw_dict[curr_poly_id] = curr_ccw
+                if not curr_collinear: 
+                    edge_dict[curr_poly_id] = False
+
+            member_dict = ({k : ccw_dict[k] for k, v in edge_dict.items() if v})
+            
+            next_entities = grouped_ents_list[i+1];
+
+            v1 = next_entities[0][1];
+
+            arr_edge = ArrangeEdge(v0, v1, member_dict)
+
+            arr_edges.append( arr_edge )
+
+            #next_poly_id = next_entity[2]
+            #next_collinear = next_entity[3]
+
+        return arr_edges
+
+
+    #
+    # 
+    #
+    #
+    def find_arrange_face_intersects(self, *mesh_face_owners ):
+
+        all_mesh_faces_indices = {key for d in mesh_face_owners for key in d}
+
+        #
+        # checking intersection of each edge 
+        #
+        # checked_edges = set();
+        def is_checked(i, j):
+            pair = (i, j) if i < j else (j, i)
+            return pair in checked_edges
+
+        def mark_checked(i, j):
+            pair = (i, j) if i < j else (j, i)
+            checked_edges.add(pair)
+
+        all_arr_edges = [];
+        for face_indi in all_mesh_faces_indices:
+
+            #TESTING()
+            #if face_indi != 0:
+            #    continue;
+
+            print(f"Face Index: {face_indi} !");
+
+            #
+            # THIS LIST is now our "index" of entities 
+            #
+            face_entities = [ elem for d in mesh_face_owners for elem in d.get(face_indi, []) ]
+
+            #
+            # have to reset based on every new face! (see is_checked and mark_checked above!!)
+            #
+            checked_edges = set()
+
+            entity_inter_dict: defaultdict[int, EntityEdge] = defaultdict(EntityEdge) 
+
+            for i, outer_ent in enumerate(face_entities):
+                for j, inner_ent in enumerate(face_entities):
+
+                    if i == j or is_checked(i,j):
+                        continue;
+                    else:
+
+                        #print(f"OUTER ENT: {outer_ent}")
+                        #print(f"INNER ENT: {inner_ent}") 
+
+                        mark_checked(i, j);
+                        entity_inter, e_t, p_t =  self.find_entity_intersection( i , outer_ent, j , inner_ent )
+
+                        if entity_inter is not None:
+                            print(f"Outer entity: {outer_ent}")
+                            print(f"Inner entity: {inner_ent}")
+
+                            if entity_inter.inter_type == EntityIntersectionType.POINT_SELF_INTERS:
+                                print("\n\n\t\t\t SELF INTERS! \n\n\t\t\t")
+
+                            entity_inter_dict[i].inters.append((e_t, entity_inter))
+                            entity_inter_dict[j].inters.append((p_t, entity_inter))
+
+            #
+            # return face_entities, entity_inter_dict
+            for entity_id, entity in enumerate(face_entities):
+
+                arrange_edges = self.create_arr_edges_from_entity( entity_id, face_entities, entity_inter_dict )
+                all_arr_edges.extend( arrange_edges );
+            
+            #return all_arr_edges
+        return all_arr_edges
+
+
+    #
+    # when we have a single edge in a face that doesn't intersect
+    # anything
+    # we can assume it have v0 and v1
+    #
+    def convert_arr_ent_edge( self, arr_ent: ArrangeEntity):
+
+        member_dict = { arr_ent.poly_id : True };
+        return ArrangeEdge( arr_ent.v0, arr_ent.v1, member_dict);
+
+
+    #
+    #
+    # returns 
+    #
+    #
+    def create_arr_edges_from_entity( self, entity_edge_index: int, face_entities: list[ArrangeEntity] , entity_inter_dict: defaultdict[EntityEdge]) -> list[ArrangeEdge]:
+
+
+        #
+        # just return the edge ENTITY
+        #   
+        if entity_edge_index not in entity_inter_dict:
+
+            print(f"No intersection for entity: {entity_edge_index}")
+            return [ self.convert_arr_ent_edge(face_entities[entity_edge_index]) ];
+
+        else:
+
+            orig_ent = face_entities[entity_edge_index]
+
+            orig_v0 = orig_ent.v0
+            orig_v1 = orig_ent.v1
+
+            #
+            # an entity is always in CCW order!!
+            #
+            v0_entry = (0.0, orig_v0, orig_ent.poly_id, True, True)
+            # ordered_ents.insert(0, v0_entry)
+            v1_entry = (1.0, orig_v1, orig_ent.poly_id, True, True)
+            # ordered_ents.append( v1_entry )
+
+            ordered_ents = [v0_entry, v1_entry]  
+
+            if entity_inter_dict[entity_edge_index].resolved:
+
+                print(f"Already resolved this edge!");
+                return [];
+            else:
+                print(f"haven't resolved this edge!");
+            
+                entity_ints = entity_inter_dict[entity_edge_index].inters;
+
+                print(f"entity {entity_edge_index} has {len(entity_ints)} interceptions")
+
+                for i , ent_int in enumerate(entity_ints):
+
+                    ent_int_t_val = ent_int[0]
+
+                    # 
+                    # the first value is a t value
+                    #
+                    ent_int = ent_int[1]
+
+                    if ent_int.inter_type == EntityIntersectionType.COLLINEAR:
+
+                        members = ent_int.member_set 
+                        members = members - {entity_edge_index}
+
+                        # 
+                        # add each collinear edge to the 
+                        # 
+                        for member in members:
+
+                            #
+                            # has to be resolved
+                            # 
+                            entity_inter_dict[member].resolved = True
+
+                            member_v0 = face_entities[member].v0
+                            member_v1 = face_entities[member].v1
+
+                            member_v0_glm = glm.vec2( self.arrange_verts[member_v0].point );
+                            member_v1_glm = glm.vec2( self.arrange_verts[member_v1].point );
+
+                            member_v0_t = self.get_t_val_arbitrar_edge(member_v0_glm, orig_v0, orig_v1);
+                            member_v1_t = self.get_t_val_arbitrar_edge(member_v1_glm, orig_v0, orig_v1);
+
+                            ordered_ents.append((member_v0_t, member_v0, face_entities[member].poly_id, True, True))
+                            ordered_ents.append((member_v1_t, member_v1, face_entities[member].poly_id, True, False))
+
+                    else:
+
+                        assert ent_int.inter_type == EntityIntersectionType.POINT or\
+                            ent_int.inter_type == EntityIntersectionType.POINT_SELF_INTERS, ent_int 
+                        assert ent_int.arr_index is not None;                
+
+                        members = ent_int.member_set - {entity_edge_index}
+
+                        assert len(members) == 1
+
+                        #
+                        # set un-packing for single item
+                        (member,) = members
+                        
+                        point_glm = glm.vec2( self.arrange_verts[ent_int.arr_index].point );
+
+                        point_t = self.get_t_val_arbitrar_edge(point_glm, orig_v0, orig_v1);
+
+                        ordered_ents.append( (point_t, ent_int.arr_index, face_entities[member].poly_id, False, None) )
+                        #
+                        # construct a 
+                        #
+                        #
+                #
+                #
+                # have to sort!
+                print("ORDERED ENTS: ");
+                print( ordered_ents );
+                ordered_ents.sort()
+
+                grouped_ordered_ents = groupby(ordered_ents, key=lambda _ent:  _ent[0])
+                grouped_ents_list = [ list(v) for k, v in grouped_ordered_ents ]
+                
+                # #
+                # #
+                # # First loop over all entities for MERGING!
+                # #
+                # # converting [[(t_val, arr_index, poly_id, collinear?),]]
+                # # to [(t_val, arr_index, collinear_polys_set, point_polys_set),]]
+                
+                merged_entities = []
+                for i in range( len( grouped_ents_list) ):
+                    curr_entities = grouped_ents_list[i]
+                    t_val = curr_entities[0][0];
+                    merge_arr_indx = min(tup[1] for tup in curr_entities)
+
+                    collinear_members = dict([])
+                    point_members = dict([])
+
+                    for entity in curr_entities:   
+                        v0 = entity[1]                     
+                        if (v0 != merge_arr_indx):
+                            print(f"HAVE TO MERGE {v0} to {merge_arr_indx}!!")
+                            self.arrange_verts[v0].merged_to = merge_arr_indx
+                            v0 = merge_arr_indx
+                        print(f"Entity: {entity}");
+                        curr_poly_id = entity[2];
+                        curr_collinear = entity[3];
+                        curr_ccw = entity[4];
+
+                        if curr_collinear:
+                            #
+                            # assert curr_ccw is , entity
+                            collinear_members[curr_poly_id] = curr_ccw
+                        else:
+                            point_members[curr_poly_id] = None
+                        
+                    merged_entities.append((t_val, merge_arr_indx, collinear_members, point_members))
+
+                arr_edges = []
+                edge_dict = defaultdict(lambda: False)
+                ccw_dict = defaultdict(lambda: False)
+                
+                for i in range( len( merged_entities ) - 1 ):
+
+                    curr_entity = merged_entities[i]
+
+                    next_entity = merged_entities[i+1];
+
+                    _v0 = curr_entity[1]
+                    _v1 = next_entity[1]
+                    for coll_poly, ccw_boo in curr_entity[2].items():
+                        edge_dict[coll_poly] = not edge_dict[coll_poly]
+                        ccw_dict[coll_poly] = ccw_boo
+
+                    member_dict = dict({k : ccw_dict[k] for k, v in edge_dict.items() if v})
+
+                    arr_edge = ArrangeEdge(_v0, _v1, member_dict)
+
+                    arr_edges.append( arr_edge )
+
+            return arr_edges;       
+
+
+    #
+    # this assumes that arrange vertex p_index is on 
+    # dir between arrange vertex v0_indx and v1_indx
+    #
+    def get_t_val_arbitrar_edge( self , p_glm: glm.vec2 , v0_indx: int, v1_indx: int ):
+
+        #p_arr = self.arrange_verts[p_indx];
+        #p_glm = glm.vec2(p_arr.point);
+
+        v0_arr = self.arrange_verts[v0_indx];
+        v0_glm = glm.vec2(v0_arr.point); 
+        v1_arr = self.arrange_verts[v1_indx];
+        v1_glm = glm.vec2(v1_arr.point); 
+
+        _dir = v1_glm - v0_glm ;
+
+        t = glm.dot(p_glm - v0_glm, _dir) / glm.dot(_dir, _dir) ;
+
+        return t
+
+    #
+    #
+    # this method assumes edges have not been checked against
+    # each other already (or might make duplicate arrange vert)
+    # returns Intersection or None
+    #   , t value entity1 or None
+    #   , t value entity2 or None
+    #
+    # t values will be None for COLLINEAR intersection
+    # non-intersections return None, None, None
+    #
+    #
+    def find_entity_intersection(self , arr_ent0_index: int
+                                    , arr_ent0: ArrangeEntity
+                                    , arr_ent1_index: int
+                                    , arr_ent1: ArrangeEntity ):
+
+        eps = 1e-9
+        assert arr_ent0.v0 is not None, f"Arrange Entity with None Vert!: {arr_ent1}"
+        assert arr_ent0.v1 is not None, f"Arrange Entity with None Vert!: {arr_ent1}"
+        assert arr_ent1.v0 is not None, f"Arrange Entity with None Vert!: {arr_ent1}"
+        assert arr_ent1.v1 is not None, f"Arrange Entity with None Vert!: {arr_ent1}"
+
+        
+        #
+        #
+        if arr_ent1.poly_id == arr_ent0.poly_id:
+            self_intersecting = True;
+        else:
+            self_intersecting = False;
+        
+
+        #
+        # ENT_0 is E
+        e0_arr = self.arrange_verts[arr_ent0.v0] 
+        e1_arr = self.arrange_verts[arr_ent0.v1] 
+
+        #assert e0_arr.poly_id == e1_arr.poly_id
+
+        #
+        # ENT_1 is P
+        p0_arr = self.arrange_verts[arr_ent1.v0] 
+        p1_arr = self.arrange_verts[arr_ent1.v1]
+
+        # assert p0_arr.poly_id == p1_arr.poly_id
+
+        #
+        # polygons CAN'T SELF INTERSECT
+        # this makes collinear logic somewhat simpler
+        #
+        
+        #
+        # we come to self-intersection!
+        #
+        #if (arr_ent0.poly_id == arr_ent1.poly_id):
+        #    return None, None, None
+
+                
+        e0_glm = glm.vec2(e0_arr.point)
+        e1_glm = glm.vec2(e1_arr.point)
+
+        print(f"E DIR: ({e0_arr.point}, {e1_arr.point})")
+        print(f"P DIR: ({p0_arr.point}, {p1_arr.point})")
+
+        p0_glm = glm.vec2(p0_arr.point)
+        p1_glm = glm.vec2(p1_arr.point)
+
+        e_dir = e1_glm - e0_glm;
+        p_dir = p1_glm - p0_glm;
+
+        denominator = self.cross_2D(p_dir, e_dir)
+        
+        rel_dir = e0_glm - p0_glm
+
+        #
+        #
+        # paralell!
+        if abs(denominator) <= eps:
+
+            print(f" Paralell edges touch?? cross product: {self.cross_2D(e_dir, rel_dir)} ")
+
+            if abs(self.cross_2D(e_dir, rel_dir)) >= eps: # never touch paralell
+                return None, None, None
+            
+            else:
+
+
+                #
+                # at this point we check for whether they overlap 
+                # at the collinear intersection
+                # 
+                len_sq = glm.dot(p_dir, p_dir)
+
+                t0 = glm.dot(e0_glm - p0_glm, p_dir) / len_sq
+                t1 = glm.dot(e1_glm - p0_glm, p_dir) / len_sq
+
+                t_start = max(0.0, min(t0, t1))
+                t_end = min(1.0, max(t0, t1))
+
+                print(f"T START: {t_start} T END: {t_end}");
+                
+                #
+                # disjoint paralells
+                if t_start > t_end + eps:
+                    return None, None, None
+
+                #
+                # because same polygon's edges cannot self-intersect
+                # here we DO Care 
+                # and should check if we need to merge down
+                # !!
+                elif abs(t_start - t_end) <= eps:
+                    
+                    intersect_tup = p0_glm + t_start * p_dir 
+
+                    
+                    typ = EntityIntersectionType.POINT
+                    ent_inter = EntityIntersection( typ )
+                    member_set = set([arr_ent0_index, arr_ent1_index])
+                    ent_inter.member_set = member_set;
+
+                    t = t_start
+                    if abs(t) <= eps:
+                        p_vert = p0_arr
+                    elif abs(t - 1.0) <= eps:
+                        p_vert = p1_arr
+
+                    if abs(t - t0) <= eps:
+                        e_vert = e0_arr
+                    elif abs(t - t1) <= eps:
+                        e_vert = e1_arr
+
+                    #
+                    # same dang arrange vert
+                    if e_vert.index == p_vert.index:
+                        return None, None, None
+
+                    else:
+                        #
+                        # merge them!
+                        #
+                        if e_vert.index < p_vert.index:
+                            merge_to_index = e_vert.index
+                            to_merge_index = p_vert.index
+
+                        else:
+                            merge_to_index = p_vert.index
+                            to_merge_index = e_vert.index
+
+
+                        self.arrange_verts[to_merge_index].merged_to = merge_to_index
+
+                #
+                # our bonafied co-linear
+                #
+                else:
+
+                    member_set = set([arr_ent0_index, arr_ent1_index])
+                    ent_intersection = EntityIntersection( EntityIntersectionType.COLLINEAR )
+                    ent_intersection.member_set = member_set
+
+                    return ent_intersection, None, None
+
+        else:
+
+            p_t = self.cross_2D(rel_dir, e_dir) / denominator
+            e_t = self.cross_2D(rel_dir, p_dir) / denominator
+
+            #
+            # notice no epsilon for upper bound!
+            p_edge_hit = 0 <= p_t < 1.0
+            e_edge_hit = 0 <= e_t < 1.0 
+
+
+            if p_edge_hit and e_edge_hit:
+
+                edge_length = glm.length(e0_glm - e1_glm);
+
+                #
+                #
+                # what's the intersection
+                point_tup = tuple(p0_glm + p_t * p_dir)
+
+                new_eps = abs(np.spacing(np.float32(point_tup[0]))) / edge_length;
+
+                
+                if self_intersecting:
+                    typ = EntityIntersectionType.POINT_SELF_INTERS ;#;;
+                else:
+                     typ = EntityIntersectionType.POINT ;
+                
+                ent_inter = EntityIntersection( typ )
+                member_set = set([arr_ent0_index, arr_ent1_index])
+                ent_inter.member_set = member_set;
+
+                #
+                # special case 
+                # where we have to merge down arrange vert
+                #
+                if p_edge_hit <= new_eps\
+                    and e_edge_hit <= new_eps:
+
+                    #
+                    # do we need to check if they're the same 
+                    # arrange index?
+                    
+                    #
+                    # merge_to: what we're going to merge to
+                    # to_merge: what's being merged
+                    if arr_ent0.v0 < arr_ent1.v0:
+
+                        merge_to_index = arr_ent0.v0
+                        to_merge_index = arr_ent1.v0
+                        prev_merged_to = e0_arr.merged_to
+
+                    else:
+
+                        merge_to_index = arr_ent1.v0
+                        to_merge_index = arr_ent0.v0
+                        prev_merged_to = p0_arr.merged_to
+
+                    print(f'''Clip on clip verts! Merging: Arrange Index {to_merge_index} which was previously
+                                merged to {prev_merged_to} into {merge_to_index}''')
+
+                    self.arrange_verts[to_merge_index].merged_to = merge_to_index                   
+
+                    ent_inter.arr_index =  merge_to_index 
+
+                #
+                #  E vert on P edge
+                elif e_edge_hit <= new_eps:
+                    arr_index = arr_ent0.v0
+
+                #
+                #  P vert on E edge
+                elif p_edge_hit <= new_eps:
+                    arr_index = arr_ent1.v0
+
+                #
+                # EDGE on EDGE
+                #
+                else: 
+                    
+                    # # # # # 
+                    # create new arrange vert ~ it is
+                    arr_index = len(self.arrange_verts)
+
+                    # # # # # 
+                    # notice we're keeping "intersections" of arrange vert empty!
+                    # will this f- us?
+                    self.arrange_verts[arr_index] = ArrangeVert(arr_index, [], point_tup, [])
+                    
+                    print(f"Creating Edge-to-edge intersection: {arr_index}")
+
+                ent_inter.arr_index = arr_index
+                return ent_inter, p_t, e_t
+
+            else:
+                return None, None, None
+
+
+
+
+    #
+    #
+    # 
+    #
+    # 
+    def find_arrange_edge_intersects(self, *mesh_edge_owners ):
+
+        all_mesh_edge_indices = {key for d in mesh_edge_owners for key in d}
+
+        #
+        # we get from arrange_edges1 all MESH edges?
+        #
+
+        arr_edges = []
+
+        for edge_indi in all_mesh_edge_indices:
+
+            mesh_entities = [
+                elem
+                for d in mesh_edge_owners
+                for elem in d.get(edge_indi, [])
+            ]
+
+            print(f"Edge: {edge_indi} Entities: {mesh_entities}");
+            curr_arr_edges = self.merge_mesh_edge_entities( edge_indi , mesh_entities )
+
+            arr_edges.extend(curr_arr_edges)
+
+        return arr_edges
+
+    #
+    # for a single mesh edge we have to know (t_val, arrange index)
+    #
+    def get_edge_owned_arrange_edges(self, edge_index, list1, list2):
+
+        v0,v1 = self.tri_edge_index[edge_index]
+
+        arrange_vert_indices = set([(0.0, v0), (1.0,v1)])
+
+        print(f"haha: {arrange_vert_indices}")
+        for edge in list1 + list2:
+
+            v0_arr_vert_indx = edge.v0
+            v0_arr_vert = self.arrange_verts[v0_arr_vert_indx]
+            print(f"v0 vert MEMBERS: {v0_arr_vert.member_set}")
+            #
+            # 3 possible types are: 
+            #   CLIP, MESH, INTERS
+            # if this is a vertex intersection then we don't necessarily
+            # know what mesh edge this is pertinent to?
+            v0_arr_vert_s = v0_arr_vert.inters[0].mesh_t
+
+
+            if ( not  self.is_mesh_vert( v0_arr_vert.index)  ):
+                arrange_vert_indices.add((v0_arr_vert_s, v0_arr_vert_indx));
+                
+            v1_arr_vert = edge.v1
+            v1_arr_vert_indx = edge.v1
+            v1_arr_vert = self.arrange_verts[v1_arr_vert_indx]
+            v1_arr_vert_s = v1_arr_vert.inters[0].mesh_t
+
+            print(f" v1 vert MEMBERS: {v1_arr_vert.member_set}")
+
+            if ( not self.is_mesh_vert( v1_arr_vert.index)  ):
+                arrange_vert_indices.add((v1_arr_vert_s, v1_arr_vert_indx));
+
+
+        return list(arrange_vert_indices)
+
+
+    #
+    #
+    #
+    def get_arr_edges_mesh_edge():
+        pass
+
+    #
+    # we need to traverse a clip poly in order to make the ArrangeEdges
+    # we need to first place all clip poly ArrangeEdges into triangle faces
+    # or triangle edges
+    def traverse_clip_poly(self, poly_index, clip_poly_list):
+
+        orig_clip_index =  self.get_merged_arrange_index(\
+                self.convert_arrange_vert_index( clip_poly_list, (poly_index ,0) ) )
+
+        trans_clip_index = orig_clip_index;
+
+        print(f"original index:{orig_clip_index} clip for poly: {poly_index}")
+
+        arrange_edges = []
         while(True):
-            curr_half_edge.visited=True
-            face_vert_indices.append(curr_half_edge.v0)
 
-            if curr_half_edge.type == ArrangeType.MESH:
-                # append opposite half-edge
-                edge_queue.append((curr_half_edge.v1, curr_half_edge.v0))
+            arr_vert = self.arrange_verts[trans_clip_index];
 
-            curr_vert = self.arrange_verts[ curr_half_edge.v1 ]
-            outgoing = curr_vert.edges
-            twin_pos = curr_half_edge.twin
+            downstream_arr_index, arr_entities = self.get_arrange_edge_next_clip_inter(arr_vert, poly_index, polygon_points)
+
+            arrange_edges.extend( arr_entities )
+
+            # print( f"edge: ({arr_edge.v0}, {arr_edge.v1})" ) ;
+            # print( arr_edge )
+            # assert arr_edge.mesh_edge_owner is not None or\
+            #      arr_edge.mesh_face_owner is not None 
+
+            print(f"ORIGNAL: {orig_clip_index}, { downstream_arr_index }");
+            if downstream_arr_index == orig_clip_index:
+                break;
+            else:
+                trans_clip_index = downstream_arr_index
+
+        return arrange_edges
+
+
+    #
+    # this traverses to next arrange_vert and spits out
+    # v1: next arrange vert, [ arrange entities ]
+    #       arrange entities are the single mesh intersections and
+    #       collinear mesh intersections that 
+    def get_arrange_edge_next_clip_inter(self, arr_vert, poly_index, clip_poly_list):
+
+        num_clip_points = len(clip_poly_list[poly_index])
+
+        #
+        # arr_vert NOT an intersection so should not be merged down
+        if len(arr_vert.inters) == 0:
+
+            assert poly_index in arr_vert.member_counter.keys() , arr_vert
+
+            #
+            # we can safely call this knowing
+            # dealing with Clip point
+            poly_id_tup = (_, edge_indx) = self.convert_arrange_to_poly_id( clip_poly_list, arr_vert.index )
+
+            print(f"CONVERTED ARRANGE VERT: {arr_vert.index} to clip poly: {poly_id_tup}")
+
+             # use barycentric way
+            face_index = self.get_tri_index_point( *arr_vert.point )
+
+            # 
+            # is this clip edge in the intersection dict?
+            #
+            if poly_id_tup in self.all_clip_edges:
+                downstream_inter = self.all_clip_edges[poly_id_tup][0]
+                downstream_arr_vert_index = downstream_inter.arrange_index
+
+            #
+            # if not
+            else:
+                arrange_edge_v1 =\
+                    self.convert_arrange_vert_index(clip_poly_list, ( poly_index , (edge_indx + 1) % num_clip_points ) )
+
+                
+                print(f"\t\tno intersections in the clip's edge arrange edge V1: {arrange_edge_v1}")
+
+                if self.arrange_verts[arrange_edge_v1].merged_to is None:
+                    downstream_arr_vert_index = arrange_edge_v1
+                else:
+                    downstream_arr_vert_index = self.arrange_verts[arrange_edge_v1].merged_to
+
+            #
+            # No wrong
+            # member_set = self.arrange_verts[downstream_arr_vert_index].member_set.intersection(arr_vert.member_set)
+            
+            # member_set = set([poly_index])
+            # arr_edge = ArrangeEdge(arr_vert.index, downstream_arr_vert_index, poly_index)
+            # arr_edge.mesh_face_owner = face_index
+            # return arr_edge
+
+            #
+            # since the arr_vert is not an intersection
+            # it's owner has to be a face
+            arr_ent = ArrangeEntity(arr_vert.index, downstream_arr_vert_index, poly_index)
+            arr_ent.mesh_face_owner = face_index
+            
+            #arr_ent.mesh_edge_owner = edge_owner
+            return downstream_arr_vert_index , [arr_ent]
+
+        #
+        # arr_vert IS an intersection!
+        #
+        else:
+            inter = None
+            #
+            # could be multiple intersections, need for relevant clip poly
+            for _intr in arr_vert.inters:
+                if _intr.clip_poly_id[0] == poly_index:
+                    inter = _intr
+
+            assert inter is not None, arr_vert.inters
+
+            print(f"found poly {poly_index}'s intersection")
+
+            poly_edge = inter.clip_poly_id[1]
+            clip_poly_order = inter.clip_poly_order
+
+            if inter.clip_feature == FeatureType.EDGE:
+
+                if len( self.all_clip_edges[inter.clip_poly_id] ) > clip_poly_order+1:
+                    downstream_inter = self.all_clip_edges[inter.clip_poly_id][clip_poly_order+1]
+                    downstream_index = downstream_inter.arrange_index
+
+                else:
+                    downstream_index = self.convert_arrange_vert_index(clip_poly_list,\
+                                                                       (poly_index, (poly_edge + 1) % num_clip_points ))
+                    
+                    downstream_inters = self.arrange_verts[downstream_index].inters
+                    downstream_inter = None 
+
+                    #
+                    # if the next arrange vert has intersections for 
+                    # chosen clip then get
+                    for intr in downstream_inters:
+                        if intr.clip_poly_id[0] == poly_index:
+                            downstream_inter = intr
+
+            else:
+
+                print(f"clip poly: {inter.clip_poly_id}, in all clip edge dict? : {inter.clip_poly_id in self.all_clip_edges}")
+                #
+                # if intersection of Edge downstream
+                if inter.clip_poly_id in self.all_clip_edges and len(self.all_clip_edges[inter.clip_poly_id]) > 0:
+                    downstream_inter = self.all_clip_edges[inter.clip_poly_id][0]
+                    downstream_index = downstream_inter.arrange_index
+
+                # if it's another Vert downstream
+                else: 
+                    downstream_index = self.convert_arrange_vert_index(clip_poly_list,\
+                                                                       (poly_index, (poly_edge + 1) % num_clip_points ))
+                    downstream_inter = None
+
+            print(f"PRE-MERGE CHECK Arrange Index: {arr_vert.index}, Downstream Index: {downstream_index}")
+
+            downstream_index = self.get_merged_arrange_index(downstream_index)
+
+            #
+            # only need to re-fetch if they've changed from checking merged vertex
+            #
+            downstream_inters = self.arrange_verts[downstream_index].inters
+
+            downstream_inter = None if len(downstream_inters) == 0 else downstream_inters[0]
+
+            print(f"POST-MERGE CHECK Arrange Index: {arr_vert.index}, Downstream Index: {downstream_index}")
+
+            print(f"downstream inter: {downstream_inter}")
+            print(f"orig inter: {inter}")
+            edge_index, edge_owner, face_owner = \
+                self.get_edge_or_face_owner_type( inter, arr_vert.index, downstream_inter, downstream_index )
+
+
+            print(f"\t\t Face Owner: {face_owner}")
+
+            entities = []
+
+            #
+            # this means that the arrange vertex lies on an 
+            #   edge that we have to consider
+            if edge_index is not None and edge_owner is None:
+                arr_ent = ArrangeEntity(arr_vert.index, None, poly_index);
+                arr_ent.mesh_edge_owner = edge_index;
+                entities.append( arr_ent )
+
+            arr_ent = ArrangeEntity(arr_vert.index, downstream_index, poly_index)
+
+            arr_ent.mesh_face_owner = face_owner
+            arr_ent.mesh_edge_owner = edge_owner
+
+            entities.append(arr_ent) ;
+
+            return downstream_index, entities
+
+    #
+    # an ArrangeEdge needs to be associated with a Tri Face
+    #
+    # arr_edge = ArrangeEdge(arr_vert.index, downstream_inter.arrange_index, ArrangeType.INTERS, False)
+    #
+    # returns (edge index (not necessarily owner), edge owner, face owner )
+    #
+    def get_edge_or_face_owner_type( self, inter_0, arr_index_0, inter_1, arr_index_1 ):
+
+        #
+        # this means that the clip vert is lie-ing inside Face
+        # 
+        if inter_1 is None:
+
+            downstream_arr = self.arrange_verts[arr_index_1];
+            face_index = self.get_tri_index_point( *downstream_arr.point );
+            #
+            # arr_edge = ArrangeEdge(arr_vert.index, arr_index_0, ArrangeType.CLIP, False)
+            # arr_edge.mesh_face_owner = face_index
+            return (inter_0.mesh_edge_index, None, face_index)
+        
+        #
+        # we're looking at intersection and downstream intersection
+        # 
+        else:
+
+            if inter_0.mesh_feature == inter_1.mesh_feature == FeatureType.EDGE:
+
+                assert inter_0.mesh_edge_index is not None
+                assert inter_1.mesh_edge_index is not None
+
+                # it's an edge!
+                if inter_0.mesh_edge_index == inter_1.mesh_edge_index:
+
+                    #arr_edge = ArrangeEdge(arr_vert.index, inter_1.arrange_index, ArrangeType.INTERS, False)
+                    #arr_edge.mesh_edge_owner = inter_0.mesh_edge_index
+                    return (inter_0.mesh_edge_index, inter_0.mesh_edge_index, None)
+
+                #
+                # what triangle has both of these edges?
+                #
+                else:
+
+                    poss_tris_inter1 = self.get_tris_edge_index( inter_0.mesh_edge_index )
+                    poss_tris_inter2 = self.get_tris_edge_index( inter_1.mesh_edge_index )
+
+                    overlap_tris = list(set(poss_tris_inter1) & set(poss_tris_inter2))
+
+                    assert len(overlap_tris) == 1, f"Wrong # overlapping tris: {overlap_tris}, edges {inter_0.mesh_edge_index}, {inter_1.mesh_edge_index}"
+
+                    #arr_edge = ArrangeEdge(arr_vert.index, inter_1.arrange_index, ArrangeType.INTERS, False)
+                    #arr_edge.mesh_face_owner = overlap_tris[0]                  
+
+                    return (inter_0.mesh_edge_index, None, overlap_tris[0])     
+                
+            elif inter_0.mesh_feature == inter_1.mesh_feature == FeatureType.VERTEX:
+
+                assert inter_0.mesh_vertex_index is not None 
+                assert inter_1.mesh_vertex_index is not None
+
+                #
+                # which edge shares these verts?
+                #
+                poss_edges = self.get_edges_vert( inter_0.mesh_vertex_index )
+                chosen_edge_index = None
+
+                for _e in poss_edges:
+                    if _e is not None:
+                        edge_index, _, _ = _e
+                        edge_v0, edge_v1 = self.tri_edge_index[edge_index]
+
+                        if edge_v0 == inter_1.mesh_vertex_index or\
+                            edge_v1 == inter_1.mesh_vertex_index:
+                            chosen_edge_index = edge_index
+
+                assert chosen_edge_index is not None, f"Could not find shared edge verts {inter_0.mesh_vertex_index}, {inter_1.mesh_vertex_index}"
+
+                return (None, chosen_edge_index, None)
+
+            else:
+                vert_inter = inter_0 if inter_0.mesh_feature == FeatureType.VERTEX else inter_1
+                edge_inter = inter_0 if inter_0.mesh_feature == FeatureType.EDGE else inter_1
+
+                assert vert_inter.mesh_feature == FeatureType.VERTEX
+
+                mesh_edge_index = edge_inter.mesh_edge_index
+
+                edge_v0, edge_v1 = self.tri_edge_index[mesh_edge_index]
+
+                if vert_inter.mesh_vertex_index in [edge_v0, edge_v1]:
+
+                    return (ArrangeType.INTERS, mesh_edge_index, None)
+
+                else:       
+                    poss_tris = self.get_tris_edge_index( edge_inter )
+
+                    assert vert_inter.mesh_vert_index is not None
+                    
+                    poss_tri_indices = [self.index_array[tri_indx] for tri_indx in poss_tris]
+
+                    chosen_tri_index = None 
+                    for tri_indx in poss_tris:
+                        poss_tri_indices = self.index_array[tri_indx]
+
+                        if vert_inter.mesh_vert_index in poss_tri_indices:
+                            chosen_tri_index = tri_indx
+
+                    assert chosen_tri_index is not None
+
+                    return (ArrangeType.INTERS, None, chosen_tri_index)
+
+    #
+    # we always get 
+    #
+    #
+    def traverse_set_poly_index( self , start_vert: ArrangeVert
+                                    , start_half_edge : ArrangeHalfEdge
+                                    , poly_id: int
+                                    , last_index: int
+                                    , ccw_dir: bool ):
+
+        curr_vert = start_vert
+        curr_orig_id = curr_vert.orig_poly_index
+
+        visited_vert_indx = set([curr_vert.index])
+        visited_vert_list = [curr_vert.index]
+        assert curr_vert.orig_poly_index is not None;
+
+        curr_half_edge = start_half_edge
+
+        while(True):
+            time.sleep(1)
 
             print(f"Curr half edge: {curr_half_edge.v0, curr_half_edge.v1}")
 
-            curr_half_edge = outgoing[(twin_pos - 1) % len(outgoing)]
-            if orig_vert_index == curr_half_edge.v0:
-                return face_vert_indices
-            
+            #for edge in curr_vert.edges:
+            #    if (poly_id, ccw_dir) in edge.member_dict.items():
+            #        new_half_edge = edge
 
-    #
-    #
-    #
-    def traverse_faces(self):
+            outgoing = curr_vert.edges
+            twin_pos = curr_half_edge.twin
 
-        inside_faces = []
+            curr_half_edge = outgoing[(twin_pos + 1) % len(outgoing)];
+            curr_vert = self.arrange_verts[curr_half_edge.v1];
 
-        # for every unique arrange_edge
-        half_edge_tup = None
-        for arr_edge in self.arrange_edges:
+            if curr_vert.index in visited_vert_indx:
+                print(f"VERT {curr_vert.index} ALREADY VISITED!! ")
+                print(visited_vert_list)
+                print()
 
-            if arr_edge.type in [ArrangeType.CLIP, ArrangeType.INTERS]:
-
-                assert arr_edge.ccw is not None
-
-                #
-                #
-                if arr_edge.ccw:
-                    v0_inside = arr_edge.v0
-                    v1_inside = arr_edge.v1
-                else:
-                    v0_inside = arr_edge.v1
-                    v1_inside = arr_edge.v0  
-
-                half_edge_tup = ( v0_inside, v1_inside ) 
+            visited_vert_indx.add(curr_vert.index);
+            visited_vert_list.append(curr_vert.index);
+            #
+            # we have index of "last" arrange vert
+            if curr_vert.index == last_index:
                 break;
-        
-        #
-        #
-        #
-        if half_edge_tup is None:
-            raise ValueError("Could not find Clip/Overlap Half-edge!")
 
-        queue = deque()
-        queue.append(half_edge_tup)
+            print(f"updated vert poly index: {curr_vert.orig_poly_index}");
 
-        while(queue):
+            #
+            # not assigned an "original vert index" yet
+            #
+            if poly_id in curr_vert.orig_poly_index:
+                curr_orig_id = curr_vert.orig_poly_index
+            else:
+                curr_vert.orig_poly_index = curr_orig_id
 
-            curr_half_edge_tup = queue.popleft();
-        
-            curr_half_edge = self.get_half_edge(*curr_half_edge_tup);
+
+
+
+    def traverse_single_face_loop(self, chosen_poly : int, orig_vert_index: int, 
+                             curr_half_edge : ArrangeHalfEdge ):
+
+        face_vert_indices = []
+
+        loop_verts = set()
+
+        while(True):
 
             if curr_half_edge.visited:
-                print(f"this half edge already visited: {curr_half_edge_tup}")
-                continue
+                print("\t\t visiting already visited edge!")
 
-            print(f"traversing half edge: {curr_half_edge_tup}")
-            
-            curr_face = self.traverse_single_face( curr_half_edge_tup[0], curr_half_edge, queue );  
-            
-            inside_faces.append( curr_face )
+            curr_half_edge.visited=True
+            face_vert_indices.append(curr_half_edge.v0)
 
-        return inside_faces                             
+            '''
+            if curr_half_edge.type == ArrangeType.MESH:
+                # append opposite half-edge
+                edge_queue.append((curr_half_edge.v1, curr_half_edge.v0))
+            '''
+            curr_vert = self.arrange_verts[ curr_half_edge.v1 ]
+
+            outgoing = curr_vert.edges
+            twin_pos = curr_half_edge.twin;
+            num_outgoing = len( outgoing ) ;
+            assert chosen_poly in curr_vert.member_counter 
+
+            print(f"Curr half edge: {curr_half_edge.v0, curr_half_edge.v1}")
+
+            print(f"MEMBER COUNT: {curr_vert.member_counter[chosen_poly]}")
+
+            if curr_vert.member_counter[chosen_poly] >= 4:
+
+                loop_verts.add( curr_half_edge.v1 )
+                #
+                # ~!!!~
+                found_loop = True
+                poss_candidates = []
+                for i in range(1, num_outgoing + 1):
+                    candidate = outgoing[(twin_pos + i) % num_outgoing]
+
+                    print(f"OPTION: {candidate}")
+                    if candidate.member_dict.keys() == {-1}:
+                        continue;
+                    #
+                    # explicitly looking for the CCW ones
+                    #
+                    if candidate.member_dict[chosen_poly]:
+                        
+                        poss_candidates.append(candidate)
+
+                assert len( poss_candidates ) == 2
+
+                #if not poss_candidates[0].visited:
+                #    curr_loop_count[chosen_poly]+=1
+
+                #
+                # take the less obvious choice (?? !!)
+                cand_0_dist = abs(curr_half_edge.v0 - poss_candidates[0].v1)
+                cand_1_dist = abs(curr_half_edge.v0 - poss_candidates[1].v1)
+
+                curr_half_edge = poss_candidates[0] if cand_0_dist > cand_1_dist else poss_candidates[1]
+
+                #curr_half_edge = poss_candidates[-1];
+
+            #
+            # Normal Case
+            #
+            else:
+
+                for i in range(1, num_outgoing + 1):
+                    candidate = outgoing[(twin_pos + i) % num_outgoing]
+
+                    if candidate.member_dict.keys() == {-1}:
+                        continue;
+                    else:
+                        curr_half_edge = candidate;
+                        break;
+                        #
+                        # continue; # ..?
+
+            
+            # time.sleep(1) ;            
+
+            #curr_half_edge = outgoing[ (twin_pos + 1) % len(outgoing) ]
+
+            if orig_vert_index == curr_half_edge.v0:
+
+                #face_vert_set = set(face_vert_indices)
+                #print(f"FACE # vert list indices: {len(face_vert_indices)} # set: {len(face_vert_set)}")
+                
+                #print(f"FACE VERTS LIST: {len(face_vert_indices)}")
+                #assert len(face_vert_indices) == len(face_vert_set)
+                face = ArrangeFace(chosen_poly, face_vert_indices, loop_verts)
+                #face.
+                #set_member_loop( curr_loop_count );
+                return face
+            
+
+    #
+    #
+    # #
+    # def traverse_faces(self):
+
+    #     inside_faces = []
+
+    #     # for every unique arrange_edge
+    #     half_edge_tup = None
+    #     for arr_edge in self.arrange_edges:
+
+    #         if arr_edge.type in [ArrangeType.CLIP, ArrangeType.INTERS]:
+
+    #             assert arr_edge.ccw is not None
+
+    #             #
+    #             #
+    #             if arr_edge.ccw:
+    #                 v0_inside = arr_edge.v0
+    #                 v1_inside = arr_edge.v1
+    #             else:
+    #                 v0_inside = arr_edge.v1
+    #                 v1_inside = arr_edge.v0  
+
+    #             half_edge_tup = ( v0_inside, v1_inside ) 
+    #             break;
+        
+    #     #
+    #     #
+    #     #
+    #     if half_edge_tup is None:
+    #         raise ValueError("Could not find Clip/Overlap Half-edge!")
+
+    #     queue = deque()
+    #     queue.append(half_edge_tup)
+
+    #     while(queue):
+
+    #         curr_half_edge_tup = queue.popleft();
+        
+    #         curr_half_edge = self.get_half_edge(*curr_half_edge_tup);
+
+    #         if curr_half_edge.visited:
+    #             print(f"this half edge already visited: {curr_half_edge_tup}")
+    #             continue
+    #
+    #         print(f"traversing half edge: {curr_half_edge_tup}")
+    #
+    #         curr_face = self.traverse_single_face( curr_half_edge_tup[0], curr_half_edge, queue );  
+    #         inside_faces.append( curr_face )
+    #     return inside_faces                             
 
         
     def get_downstream_edges_mesh_vert( self, mesh_vert ):
@@ -2431,44 +3860,40 @@ class MeshCut:
 
         return math.atan2(dy, dx)
 
-
     #
     # can only use once all mesh & clip vertices have been
     # created for merge-down possibility
-    def convert_clip_arrange_index(self, clip_poly_edge):
+    # def convert_clip_arrange_index(self, clip_poly_edge):
+    #     clip_arrange_index = clip_poly_edge+self.num_mesh_verts
+    #     assert clip_arrange_index in self.arrange_verts, f"{clip_arrange_index} from {clip_poly_edge} not in ArrangeVerts"
+    #     merged_to = self.arrange_verts[clip_arrange_index].merged_to
 
-        clip_arrange_index = clip_poly_edge+self.num_mesh_verts
-
-        assert clip_arrange_index in self.arrange_verts, f"{clip_arrange_index} from {clip_poly_edge} not in ArrangeVerts"
-
-        merged_to = self.arrange_verts[clip_arrange_index].merged_to
-
-        if merged_to is None:
-            return clip_arrange_index
-        else:
-            return merged_to
+    #     if merged_to is None:
+    #         return clip_arrange_index
+    #     else:
+    #         return merged_to
 
 
     #
     # "downstream" is considered toward higher pixels for mesh intersections
     # and toward higher index clip points.
-    def get_arrange_clip_edge_from_vert( self, arrange_vert, num_clip_points ):
+    # def get_arrange_clip_edge_from_vert( self, arrange_vert, num_clip_points ):
 
-        clip_index = arrange_vert.index - self.num_mesh_verts
+    #     clip_index = arrange_vert.index - self.num_mesh_verts
 
-        #
-        # intersection on clip's edge?
-        if (0,clip_index) in self.all_clip_edges:
+    #     #
+    #     # intersection on clip's edge?
+    #     if (0,clip_index) in self.all_clip_edges:
 
-            next_inters = self.all_clip_edges[(0,clip_index)][0]
-            arrange_edge_v1 = next_inters.arrange_index
+    #         next_inters = self.all_clip_edges[(0,clip_index)][0]
+    #         arrange_edge_v1 = next_inters.arrange_index
 
-        else:
-            arrange_edge_v1 =\
-                self.convert_clip_arrange_index((clip_index + 1) % num_clip_points)
+    #     else:
+    #         arrange_edge_v1 =\
+    #             self.convert_clip_arrange_index((clip_index + 1) % num_clip_points)
 
 
-        return ( self.convert_clip_arrange_index(clip_index), arrange_edge_v1 )
+    #     return ( self.convert_clip_arrange_index(clip_index), arrange_edge_v1 )
 
 
 
@@ -2504,7 +3929,6 @@ class MeshCut:
         if inter.clip_feature == FeatureType.EDGE:
             if len(self.all_clip_edges[inter.clip_poly_id]) > clip_poly_order+1:
                 downstream_inter = self.all_clip_edges[inter.clip_poly_id][clip_poly_order+1]
-
                 downstream_index = downstream_inter.arrange_index
             else:
                 downstream_index = self.convert_clip_arrange_index((poly_edge + 1) % num_clip_points)
@@ -2607,7 +4031,7 @@ class MeshCut:
     # get single "downstream" arrangement edge for a given vert index
     def get_arrange_mesh_edge_from_vert( self, index, edge_index ):
 
-        if edge_index in self.all_mesh_edges:
+        if edge_index in self.all_mesh_edges and len(self.all_mesh_edges) > 0:
             next_inter = self.all_mesh_edges[edge_index][0]
 
             # over-writing above v1
@@ -2699,183 +4123,6 @@ class MeshCut:
 
 
     #
-    # 
-    #
-    def split_edges(self, poly_clip_list):
-
-        '''
-        point: Tuple[float, float]
-        mesh_feature: FeatureType
-        clip_feature: FeatureType
-
-        # Everything else
-        orig_point: Optional[Tuple[float, float]] = None
-        mesh_edge_index: Optional[int] = None
-        mesh_edge_order: Optional[int] = None 
-        mesh_vertex_index: Optional[int] = None
-
-        letter : Optional[str] = None
-
-        arrange_index: Optional[int] = None
-        
-        graticule: Optional[Graticule] = None
-        grat_pix0: Optional[Tuple[int, int]] = None
-        grat_pix1: Optional[Tuple[int, int]] = None
-
-        # For clip polygon features we always
-        # know that CW is ClipVerts[clip_poly_id(n, m), clip_poly_id(n+1, m)]
-        # so we index the Clip Edge/Vertex Intersection the same?
-        clip_poly_id: Optional[int] = None
-        clip_poly_order: Optional[int] = None
-
-        mesh_t: Optional[int]  = None
-        clip_t: Optional[int]  = None
-        '''
-
-        #
-        # all mesh verts
-        #
-        for mesh_vert_indx, _inters in self.all_mesh_verts.items():
-            curr_inters = _inters[0]
-
-            print(f"PROCESSING MESH VERT: {mesh_vert_indx}")
-            self.split_mesh_edges_vertex_inters(poly_clip_list, curr_inters)
-
-        num_arrange = len(self.arrange_verts.keys())
-
-        num_null = 0
-        for k,v in self.arrange_verts.items():
-
-            if v is None:
-                num_null+=1
-
-        print(f"NUMBER PRE-ADD INTERS ARRANGE VERTS: {num_arrange}, w/ {num_null} MERGED\n")
-    
-        #
-        # we ~may~ actually need
-        # to add intersections to the index now :^)
-        #
-        addtl_inter_iter = 0
-
-        for mesh_edge_indx, _inters in self.all_mesh_edges.items():
-
-            num_inters_edge = len(_inters)
-
-            if num_inters_edge == 0:
-                continue; 
-            
-            mesh_v0 , mesh_v1 = self.tri_edge_index[ mesh_edge_indx ]
-
-            for _i , _inter in enumerate(_inters):
-                is_first = _i == 0
-                is_last = _i == num_inters_edge - 1
-
-                assert _inter.mesh_feature == FeatureType.EDGE
-
-                #
-                # mesh edge - on - clip edge --> need new intersection!
-                if _inter.clip_feature == FeatureType.EDGE:
-                    arrange_vert_indx = addtl_inter_iter + self.num_clip_verts + self.num_mesh_verts
-                    addtl_inter_iter+=1
-                    new_arrange_vert=True
-                #
-                # clip vert - on - clip edge
-                else:
-
-                    # can't possibly be merged clip
-                    arrange_vert_indx = _inter.clip_poly_id[1] + self.num_mesh_verts
-                    new_arrange_vert = False
-
-                if is_first:
-                    prev_vert = mesh_v0
-
-                    # need to amend it's mesh edges
-                    self.method_split_vert_mesh_edge(mesh_v0, mesh_v1, arrange_vert_indx)
-                else:
-                    #
-                    # it's the previous indx right?
-                    pass;
-
-                if is_last:
-                    next_vert = mesh_v1
-
-                    # need to modify it's MESH edges
-                    self.method_split_vert_mesh_edge(mesh_v1, mesh_v0, arrange_vert_indx)
-                else:
-                    #next_vert = new_arrange_vert_indx+1
-                    pass;
-
-                curr_vert = arrange_vert_indx
-
-                # we need to modify the previous
-                # new jaunt
-                # assert new_arrange_vert_indx not in self.arrange_verts
-
-                # new edge
-            
-                new_edge0 = ArrangeEdge(arrange_vert_indx
-                            , prev_vert
-                            , curr_vert, 2 )
-
-                if new_arrange_vert:
-                    arr_vert = ArrangeVert(arrange_vert_indx, [new_edge0], ArrangeType.INTERS, _inter.point)
-
-                    self.arrange_verts[arrange_vert_indx] = arr_vert 
-
-                    print(f"Creating new arrange intersection {arrange_vert_indx}")       
-
-                else:
-                    self.upsert_edge(arrange_vert_indx, prev_vert)
-                    #self.arrange_verts[arrange_vert_indx].edges.append( new_edge0 )
-
-                #
-                # in this case we need to refer to prev_vert (which is not a mesh vertex)
-                #
-                if not is_first:
-                    new_edge1 = ArrangeEdge(prev_vert,
-                                            arrange_vert_indx
-                                            , curr_vert, 2 )
-                    
-                    #self.arrange_verts[prev_vert].edges.append(new_edge1)
-                    self.upsert_edge(prev_vert,arrange_vert_indx)
-
-                prev_vert = curr_vert
-
-                # 
-                # need prev_vert
-                #      curr_vert
-                #      next_vert
-
-                # if is_first:
-                #     prev_vert = 
-
-
-                #     self.arrange_verts[new_arrange_vert_indx]
-    
-        # poly = poly_list[curr_poly_index]
-        # n = len(poly)
-        # curr_clip_point = poly[curr_poly_edge]
-        # next_clip_point = poly[(curr_poly_edge + 1) % n]
-        # prev_clip_point = poly[(curr_poly_edge + n - 1) % n]
-
-
-    # VOID!
-    # vert_indx: the 
-    # curr_indx: the edges other vert
-    # replace_index: the new index of intersection
-    def method_split_vert_mesh_edge(self, vert_indx, curr_indx, replace_index):
-
-        print(f"splitting the mesh edge for vert: {vert_indx}")
-        
-        for edge in self.arrange_verts[vert_indx].edges:
-
-            if edge.v1 == curr_indx:
-                print(f"Replacing {edge.v1} wif { replace_index }")
-                edge.v1 = replace_index
-
-        print( self.arrange_verts[vert_indx] )
-
-    #
     # void method
     # 
     #
@@ -2952,6 +4199,342 @@ class MeshCut:
 
 
     #
+    # convert to Arrange index
+    # do merged down conversion!
+    def convert_arrange_vert_index(self, poly_clip_list, poly_id):
+
+        index = self.num_mesh_verts;
+        for i in range(poly_id[0]):
+            index += len(poly_clip_list[i])
+
+        index += poly_id[1]
+
+        return index
+
+    #
+    # get the "merged down" index, notice we just return original 
+    #   if not merged
+    def get_merged_arrange_index(self, index):
+
+        if self.arrange_verts[index].merged_to is None:
+            return index
+        else:
+            return self.arrange_verts[index].merged_to
+
+    #
+    # this only works if arrange vert is actually clip!
+    #
+    def convert_arrange_to_poly_id(self, poly_clip_list, arrange_index):
+        index = arrange_index - self.num_mesh_verts
+
+        if index < 0:
+            return None  # Mesh vertex
+
+        for poly_id, poly in enumerate(poly_clip_list):
+            if index < len(poly):
+                return (poly_id, index)
+
+            index -= len(poly)
+
+        return None  # Intersection vertex
+
+
+    def resolve_loops( self, poly_id, all_arr_edges ):
+
+        queue = deque()
+
+        for arr_edge in all_arr_edges:
+            if poly_id in arr_edge.member_dict.keys():
+                assert arr_edge.member_dict is not None
+                #
+                # ~is it ccw~ ?
+                queue.append(arr_edge)
+
+    def calculate_signed_area(self, face: ArrangeFace):
+
+        poly_point_tups = [self.arrange_verts[indx].point for indx in face.indices];
+        
+        poly_point_tups.reverse()
+        #
+        # sum pair
+        sum_pairs = list( zip(poly_point_tups, poly_point_tups[1:] + poly_point_tups[:1]))
+
+        return sum([ self.cross_2D(glm.vec2(pair[0]), glm.vec2(pair[1])) for pair in sum_pairs ]);
+
+
+    #
+    #
+    # https://jeffe.cs.illinois.edu
+    #
+    def windingNumber(self, P, o):
+        wind = 0
+
+        #o = glm.vec2(self.interpolate_xy_coords((-1, -1))[:2]);
+        n = len(P)
+        for i in range(n):
+            p = P[i]
+            q = P[(i+1)%n]
+            Delta = (p.x - o.x)*(q.y - o.y) - (p.y - o.y)*(q.x - o.x)
+            if p.x <= o.x < q.x and Delta > 0:
+                wind += 1
+            elif q.x <= o.x < p.x and Delta < 0:
+                wind -= 1
+        return wind
+        
+    def get_left_right_vectors( self, vec2 : glm.vec2):
+
+        left_rot_matrix = glm.mat2(0, 1, -1, 0)
+        right_rot_matrix = glm.mat2(0, -1, 1, 0)
+
+        return glm.normalize(left_rot_matrix * vec2), glm.normalize(right_rot_matrix * vec2)
+
+
+    def get_interior_point(self, a: glm.vec2, b: glm.vec2):
+
+        eps = 1e-4
+        mid = (a + b) / 2
+        left, right = self.get_left_right_vectors(b - a);
+
+        return mid + eps * left
+
+
+    def windingFacePoint(self, face, pnt):
+        
+        poly_point_tups = [self.arrange_verts[indx].point for indx in face.indices];
+            
+        poly_points = [ glm.vec2(p) for p in poly_point_tups ]
+
+        return self.windingNumber(poly_points, pnt);
+
+    #
+    #
+    #
+    def checkWinding(self, faces):
+
+        for _i, face in enumerate(faces):
+
+            for vert_indx in face.indices:
+                vert = self.arrange_verts[vert_indx];
+                if face.poly_id in vert.edges[0].member_dict and vert.edges[0].member_dict[face.poly_id]:
+                    chosen_half = vert.edges[0]
+                elif face.poly_id in vert.edges[1].member_dict and vert.edges[1].member_dict[face.poly_id]:
+                    chosen_half = vert.edges[1]               
+
+            print(f"Chosen half: {chosen_half}")
+
+            chosen_half_a = glm.vec2( self.arrange_verts[chosen_half.v0].point )
+            chosen_half_b = glm.vec2( self.arrange_verts[chosen_half.v1].point )
+
+            interior_pnt = self.get_interior_point( chosen_half_a, chosen_half_b )
+
+            poly_point_tups = [self.arrange_verts[indx].point for indx in face.indices];
+            
+            poly_points = [ glm.vec2(p) for p in poly_point_tups ]
+
+            print(f"\t\t\tPOINT FACE: { _i } POLY: {face.poly_id} INSIDE WINDING NUMBER {self.windingNumber(poly_points, interior_pnt)} ")
+
+
+    def label_arrange_vert_clip_index( self, polygon_points, poly_id ):
+
+        first_clip_vert = None
+        last_clip_vert = None
+
+        last_poly_index = len(polygon_points[poly_id]) / 2
+
+        for arr_vert in self.arrange_verts.values():
+            
+            print( arr_vert.orig_poly_index );
+            
+            if (poly_id, 0) in arr_vert.orig_poly_index.items():
+                first_clip_vert = arr_vert
+
+            if (poly_id, last_poly_index) in arr_vert.orig_poly_index.items():
+                last_clip_vert = arr_vert
+
+        if first_clip_vert is not None:
+            print(f"found first clip arrange vert (index): {first_clip_vert.index}");
+
+        if last_clip_vert is not None:
+            print(f"found last clip arrange vert (index): {last_clip_vert.index}");
+
+        cand0_half_edges = list( filter(lambda e: poly_id in e.member_dict and e.member_dict[poly_id], arr_vert.edges ) );
+        
+        print(f"# first vert candidates: {cand0_half_edges}")
+
+        half_edge0 = cand0_half_edges[0]
+
+        #
+        # want the first CLOCK-W ??
+        cand1_half_edges = list(filter(lambda e: poly_id in e.member_dict and not e.member_dict[poly_id], arr_vert.edges ) );
+
+        half_edge1 = cand1_half_edges[0]
+
+        print( f"# first vert candidates: {len(cand1_half_edges)}" );
+
+        time.sleep(2);
+
+
+        #
+        # found first clip arrange vert (index): 9
+        # found last clip arrange vert (index): 30
+        #
+        # NEEDS TO TAKE A HALF-EDGE
+        self.traverse_set_poly_index( first_clip_vert, half_edge0,  0, last_clip_vert.index, True )
+        self.traverse_set_poly_index( last_clip_vert,  half_edge1,  0, first_clip_vert.index, False )
+            
+    
+    #
+    #
+    # TRAVERS KELCE
+    #   doesn't make sense to traverse -1 volumetric
+    #
+    def traverse_faces( self, poly_id, arrange_edges ):
+
+        inside_faces = []
+
+        queue = deque()
+
+        for arr_edge in arrange_edges:
+            if poly_id in arr_edge.member_dict.keys():
+
+                assert arr_edge.member_dict is not None
+                #
+                # is it ccw?
+                half_edge_tup = arr_edge.get_ccw_tup( poly_id )
+
+                queue.append(half_edge_tup)
+        
+        if half_edge_tup is None:
+            raise ValueError("Could not find Clip/Overlap Half-edge!")
+
+        #loop_counter = Counter()
+
+        while(queue):
+
+            curr_half_edge_tup = queue.popleft();
+            curr_half_edge = self.get_half_edge(*curr_half_edge_tup);
+
+            if curr_half_edge.visited:
+                print(f"this half edge already visited: {curr_half_edge_tup}")
+                continue;
+            else:
+                print(f"NOT visited entering into single face {curr_half_edge}")
+
+            #time.sleep(1)
+
+            curr_face = self.traverse_single_face_loop( poly_id, curr_half_edge_tup[0], curr_half_edge ) ;  
+            
+            inside_faces.append( curr_face );
+
+            print("BREAKING");
+
+            # break;
+
+        #
+        # 
+        #
+        '''
+        loop_group = dict()
+        for face in inside_faces:
+            frozo = frozenset( face.loop_verts )
+            loop_group[frozo] = loop_group.get(frozo, []) + [face]
+
+        final_faces = []
+        for loop_g, faces in loop_group.items():
+            if loop_g is None:
+                face.extend(faces)
+            else:
+
+                max_vert_loop_face = max(faces, key=lambda f: len(f.indices))
+                
+                #
+                # loops for same vert!
+                #
+                for loop_face in faces:
+
+                    if loop_face == max_vert_loop_face:
+                        pass
+                    else:
+                        loop_face.is_inner_loop=True
+
+                    final_faces.append( loop_face );
+        '''
+        return inside_faces
+
+
+    #
+    # modifies the ArrangeVerts index
+    #
+    #
+    def create_half_edges(self, all_arrange_edge):
+
+        half_edge_index = 0
+        for _i , arrange_edge in enumerate(all_arrange_edge):
+            v0 = arrange_edge.v0
+            v1 = arrange_edge.v1
+
+            member_d = arrange_edge.member_dict
+            inverted_member_d = {k: not v for k, v in member_d.items()}
+
+            half_edge0 = ArrangeHalfEdge( half_edge_index, v0, v1, member_d )
+
+            half_edge_index+=1; 
+
+            half_edge1 = ArrangeHalfEdge( half_edge_index, v1, v0, inverted_member_d )
+
+            half_edge_index+=1; 
+            self.arrange_verts[v0].edges.append( half_edge0 )
+            self.arrange_verts[v1].edges.append( half_edge1 )
+            
+        #
+        # sort all the half-edges
+        # 
+        #
+        for v_i,vert in self.arrange_verts.items():
+            print(f"Arrange Vert {v_i} \n\t incidence: {len(vert.edges)}")
+            self.arrange_verts[v_i].edges.sort(
+                key=lambda h: self.halfedge_angle(h)
+            )
+            print(f"Order L/down -> L/up: {self.arrange_verts[v_i].edges}")
+
+        #
+        # Assign the TWINS IN EACH
+        #  
+        for arrange_edge in all_arrange_edge:
+            v0 = arrange_edge.v0
+            v1 = arrange_edge.v1
+
+            edge_index0 = next(
+                    i for i, ed in enumerate(self.arrange_verts[v0].edges)
+                    if ed.v0 == v0 and ed.v1 == v1
+                )
+            
+            edge_index1 = next(
+                    i for i, ed in enumerate(self.arrange_verts[v1].edges)
+                    if ed.v0 == v1 and ed.v1 == v0
+                )           
+
+            #
+            # twin edges should know where each other are 
+            # in 
+            self.arrange_verts[v0].edges[edge_index0].twin = edge_index1
+            self.arrange_verts[v1].edges[edge_index1].twin = edge_index0
+
+        #
+        # Do I need to do anything here, for memberships counter
+        #
+        #
+        for v_i , __ in self.arrange_verts.items():
+            
+            # self.arrange_verts[v_i].member_counter.clear() # clear it LMA(o)
+            for edg in self.arrange_verts[v_i].edges:
+                print(f"EDGE: {edg}")
+
+                for edge_member in edg.member_dict.keys(): 
+                    self.arrange_verts[v_i].member_counter[ edge_member ]+=1 ;
+    
+
+    #
     # for each "vertex" in our arrangement need to calculate the 
     # incoming edges
     #
@@ -2994,7 +4577,65 @@ class MeshCut:
             arr_vert = ArrangeVert(clip_i+clip_start_index, [arr_edge_prev, arr_edge_curr]
                             , ArrangeType.CLIP, point_tup)
 
-            self.arrange_verts[clip_i+clip_start_index] = arr_vert 
+            self.arrange_verts[clip_i + clip_start_index] = arr_vert 
+
+
+    def process_clip_polys(self, polygon_points):
+
+        self.perform_clipping_degenerate( polygon_points )
+
+        self.create_arrange_edges( polygon_points )
+
+        mesh_edge_owners = defaultdict( list )
+        mesh_face_owners = defaultdict( list )
+
+        for poly_i in range(len(polygon_points)):
+
+            arr_edges = self.traverse_clip_poly(poly_i, polygon_points)
+            self.create_face_edge_owner_dicts( mesh_face_owners, mesh_edge_owners, arr_edges )
+       
+        # merge_mesh_edge_entities( self, mesh_edge_index, mesh_entities )
+
+        #
+        # return mesh_edge_owners, mesh_face_owners
+        #
+
+        #
+        #
+        # find the edge owned arrange_edges
+        #
+        new_arrange_edges = self.find_arrange_edge_intersects( mesh_edge_owners )#, mesh_edge_owners2 \
+                #, mesh_edge_owners3 )
+        #
+        # ZIV
+        #
+        new_face_arrange_edges = self.find_arrange_face_intersects( mesh_face_owners
+                                                    )
+
+        remaining_arrange_edges = mesh.find_remaining_arrange( mesh_edge_owners )
+
+        all_arr_edges = new_arrange_edges + new_face_arrange_edges + remaining_arrange_edges
+
+        self.create_half_edges( all_arr_edges );
+
+        # arr_edge_dict = {
+        #     "edge owned": new_arrange_edges,
+        #     "face owned": new_face_arrange_edges,
+        #     "no entities": remaining_arrange_edges,
+        # }
+
+        all_faces = []
+        
+        '''
+        for poly_i in range(len(polygon_points)):
+
+            curr_faces = self.traverse_faces( poly_i, all_arr_edges )
+            all_faces.extend(curr_faces)
+        '''
+        return all_arr_edges, all_faces
+        
+
+
 
     #
     # degeneracy leaks into codebase, now our primary method
@@ -3004,7 +4645,13 @@ class MeshCut:
 
         self.all_mesh_edges = defaultdict( list )
 
-        self.all_mesh_verts = defaultdict( list )
+        #
+        # All mesh verts is special because we might have multiple graticule intersections
+        # for single clip that we only want to represent once
+        # BUT want to represent multiple clip polygons
+        #      ----> self.all_mesh_verts[mesh_vert_id][clip_poly_id] 
+        #
+        self.all_mesh_verts = defaultdict(lambda: defaultdict(list))
 
         # only have vertex/edge separate indices for mesh!
         # self.all_clip_edges = defaultdict( lambda: defaultdict(self.make_both_edge_dict) )
@@ -3014,7 +4661,7 @@ class MeshCut:
 
         #
         # now a "poly" is a single clipping entity
-        for poly_id, poly in enumerate( poly_clip_list ): #[ ccw_quad_points ] ):
+        for poly_index, poly in enumerate( poly_clip_list ):
 
             poly_num_edges = len(poly)
 
@@ -3026,7 +4673,13 @@ class MeshCut:
                 clip_p0 = poly[_j]
                 clip_p1 = poly[(_j+1) % poly_num_edges]
 
-                poly_edge_inters = self.clip_mesh_edges_degenerate( clip_p0, clip_p1, (0,_j), poly_num_edges )
+                #
+                # NOTICE the first clip poly is ID = 0!
+                #   we reserve -1 as the mesh index
+                poly_id = poly_index
+                poly_edge_inters = self.clip_mesh_edges_degenerate( clip_p0, clip_p1, (poly_id,_j), poly_num_edges )
+
+                #if poly_id == 1 and _
 
                 # self.all_clip_edges[ poly_id,_j] = poly_edge_inters
 
@@ -3037,8 +4690,14 @@ class MeshCut:
                     #
                     if _inter.mesh_feature == FeatureType.VERTEX:
 
-                        if _inter.mesh_vertex_index not in self.all_mesh_verts:
-                            self.all_mesh_verts[_inter.mesh_vertex_index].append(_inter)
+                        #
+                        # one of each clipping poly
+                        #
+                        clip_poly_id = _inter.clip_poly_id
+
+                        if poly_id not in self.all_mesh_verts[_inter.mesh_vertex_index]:
+
+                            self.all_mesh_verts[_inter.mesh_vertex_index][poly_id].append(_inter)
                         # else:
                         #     #
                         #     # we've already seen this Mesh vertex intersection!
@@ -3063,19 +4722,24 @@ class MeshCut:
                         print(f"CLIP POLY ID: {_inter.clip_poly_id}")
                         self.all_clip_edges[_inter.clip_poly_id].append(_inter)
 
-            
+
                 #
-                # sort the clip edges!
-                # b/c at end of loop for single clip
-                self.all_clip_edges[(0,_j)].sort( key=lambda _inte: _inte.clip_t )
+                # only if we have some intersections do we want to call: 
+                #   all_clip_edges[(poly_id,_j)]
+                #
+                if len(poly_edge_inters) > 0:
+                    #
+                    # sort the clip edges!
+                    # b/c at end of loop for single clip
+                    self.all_clip_edges[(poly_id,_j)].sort( key=lambda _inte: _inte.clip_t )
 
-                for i in range( len(self.all_clip_edges[(0,_j)]) ):
-                    self.all_clip_edges[(0,_j)][i].clip_poly_order = i
+                    for i in range( len(self.all_clip_edges[(poly_id ,_j)]) ):
+                        self.all_clip_edges[(poly_id,_j)][i].clip_poly_order = i
         #
         # with single clipping polygon shouldn't have multiple
         # intersections per mesh tri vertex
-        for vert_i, val in self.all_mesh_verts.items():
-            assert len(val) == 1 , f"Multiple intersections found vertex {vert_i}"
+        #for vert_i, val in self.all_mesh_verts.items():
+        #    assert len(val) == 1 , f"Multiple intersections found vertex {vert_i}"
 
         #
         # now we modify in place the edge intersections
@@ -3087,82 +4751,6 @@ class MeshCut:
             for __i,inter in enumerate( self.all_mesh_edges[tri_edge_i] ):
 
                 self.all_mesh_edges[tri_edge_i][__i].mesh_edge_order = __i;
-
-
-
-    #
-    # for test situations this is helpful to be able to run 
-    # multiple times "reseting"
-    #
-    #
-    def perform_clipping(self, poly_clip_list):
-
-        self.all_mesh_edges = defaultdict( list )
-
-        self.all_mesh_verts = defaultdict( list )
-
-        # only have vertex/edge separate indices for mesh!
-        # self.all_clip_edges = defaultdict( lambda: defaultdict(self.make_both_edge_dict) )
-        self.all_clip_edges = defaultdict( list )
-
-        self.all_clip_verts = defaultdict( list )
-
-        #
-        # now a "poly" is a single clipping entity
-        for poly_id, poly in enumerate( poly_clip_list ): #[ ccw_quad_points ] ):
-
-            poly_num_edges = len(poly)
-
-            print(f"poly: {poly}")
-
-            for _j in range(len(poly)):
-
-                clip_p0 = poly[_j]
-                clip_p1 = poly[(_j+1) % poly_num_edges]
-
-                poly_edge_inters = self.clip_mesh_edges( clip_p0, clip_p1, (0,_j), poly_num_edges )
-
-                self.all_clip_edges[poly_id , _j] = poly_edge_inters
-
-                for _inter in poly_edge_inters:
-
-                    #
-                    # MESH
-                    #
-                    if _inter.mesh_feature == FeatureType.VERTEX:
-
-                        if _inter.mesh_vertex_index not in self.all_mesh_verts:
-                            self.all_mesh_verts[_inter.mesh_vertex_index].append(_inter)
-                    else:
-                        assert _inter.mesh_feature == FeatureType.EDGE, "Unknown feature type detected"
-                        self.all_mesh_edges[_inter.mesh_edge_index].append(_inter)
-
-                    #
-                    # CLIP
-                    #
-                    if _inter.clip_feature == FeatureType.VERTEX:
-                        if _inter.clip_poly_id not in self.all_clip_verts:
-                            self.all_clip_verts[_inter.clip_poly_id].append(_inter)
-
-        #
-        # with single clipping polygon shouldn't have multiple
-        # intersections per mesh tri vertex
-        for vert_i, val in self.all_mesh_verts.items():
-            assert len(val) == 1 , f"Multiple intersections found vertex {vert_i}"
-
-        #
-        # now we modify in place the edge intersections
-        for tri_edge_i, intersections in self.all_mesh_edges.items():
-
-            self.all_mesh_edges[tri_edge_i].sort( key=lambda _inte: _inte.mesh_t )
-
-            # Do we need this?
-            for __i,inter in enumerate( self.all_mesh_edges[tri_edge_i] ):
-
-                self.all_mesh_edges[tri_edge_i][__i].mesh_edge_order = __i;
-
-
-
 
 
     #
@@ -4188,19 +5776,6 @@ class MeshCut:
              }
         }
 
-    def get_left_right_vectors(self, prev_vec, next_vec):
-        #left_rot_matrix = glm.mat2(0, 1, -1, 0)
-        #right_rot_matrix = glm.mat2(0, -1, 1, 0)
-
-        #return glm.normalize(left_rot_matrix * vec2), glm.normalize(right_rot_matrix * vec2)
-        #return  glm.normalize(glm.vec2(-vec2.y, vec2.x)), glm.normalize(glm.vec2(vec2.y, -vec2.x))
-
-        if prev_vec is None:
-            avg_vec = next_vec
-        elif next_vec is None:
-            avg_vec = prev_vec
-        else:
-            avg_vec = (next_vec+prev_vec)/2
 
         #
         # image coordinates go down!
@@ -4364,8 +5939,15 @@ class MeshCut:
 
     #
     # Pixel must be within raster bounds, can be at the borders tho
-    #
+    # returns Tri (not used too much in MeshCut), tri_index
     def get_candidate_tris(self, pixel_x, pixel_y):
+
+        vert_indx = pixel_y*self.num_cols + pixel_x
+
+        #
+        # 6 triangle candidates
+        #
+        tri_candidates = self.reverse_tri_index[ vert_indx ]
     
         if (pixel_x == self.num_cols - 1 and pixel_y == self.num_rows - 1):
             tri1_v1_st = (pixel_x, pixel_y)
@@ -4376,7 +5958,7 @@ class MeshCut:
 
             #print(tri1_coords)
             tri1 = Triangle(tri1_coords, tri1_sts)
-            return tri1, None
+            return (tri1, None)
 
         elif pixel_x == self.num_cols - 1:
             tri1_v1_st = (pixel_x, pixel_y)
@@ -4728,8 +6310,6 @@ if __name__ == "__main__":
 
                         #tri_edge_array.append([])
                         #tri_edge_array.append([])
-
-        fig, ax = plt.subplots( figsize=(14, 14) )
     
         # ds = gdal.Open( str(raster_path) )
         # width = ds.RasterXSize
@@ -4752,7 +6332,6 @@ if __name__ == "__main__":
             tex_ys.ravel(),
             np.asarray(tex_index_array)
         )
-        
         
         mesh = MeshCut(buffer_array, index_array, new_transf, bounds)
 
@@ -4808,8 +6387,17 @@ if __name__ == "__main__":
         #road_test_index = [[0, 3]]
         road_test_index = [[0, 1]]
 
-        ccw_quad_points, ccw_quad_index = mesh.create_quad_from_points( road_test_points[0], road_test_index[0] )
+        #ccw_quad_points, ccw_quad_index = mesh.create_quad_from_points( road_test_points[0], road_test_index[0] )
 
+        roadbuilder = RoadBuild();
+
+        test_road_points = [mesh.interpolate_xy_coords((0.5 , 0))
+                            , mesh.interpolate_xy_coords((0.5 , 0.5))
+                            , mesh.interpolate_xy_coords((0.5 , 0.75))
+                            , mesh.interpolate_xy_coords((0.5 , 1.75))];
+
+        
+        road_poly, road_center = roadbuilder.create_road( test_road_points )
 
         '''
         x,y = zip( *clip_poly_dict[0]["points"]+[clip_poly_dict[0]["points"][0]] )#[:2] )
@@ -4827,7 +6415,66 @@ if __name__ == "__main__":
         bigger_rect2 = [ mesh.interpolate_xy_coords((0.3, 0))[:2], mesh.interpolate_xy_coords((2, 0))[:2] ,\
                             mesh.interpolate_xy_coords((2, 1.25))[:2], mesh.interpolate_xy_coords((0.3, 1.25))[:2] ]
 
-        ccw_quad_points = bigger_rect2
+        bigger_rect3 = [ mesh.interpolate_xy_coords((0.3, 0))[:2], mesh.interpolate_xy_coords((2, 0))[:2] ,\
+                            mesh.interpolate_xy_coords((2, 1.75))[:2], mesh.interpolate_xy_coords((0.3, 1.75))[:2] ]
+
+        tiny_rect = [ mesh.interpolate_xy_coords((0.1, 0))[:2], mesh.interpolate_xy_coords((0.2, 0))[:2] ,\
+                            mesh.interpolate_xy_coords((0.2, 1.75))[:2], mesh.interpolate_xy_coords((0.1, 1.75))[:2] ]
+
+        tiny_rect2 = [ mesh.interpolate_xy_coords((0.3, 0))[:2], mesh.interpolate_xy_coords((0.75, 0))[:2] ,\
+                            mesh.interpolate_xy_coords((0.75, 1.75))[:2], mesh.interpolate_xy_coords((0.3, 1.75))[:2] ]
+
+        tiny_rect3 = [ mesh.interpolate_xy_coords((0.4, 0))[:2], mesh.interpolate_xy_coords((1.0, 0))[:2] ,\
+                            mesh.interpolate_xy_coords((1.0, 1.85))[:2], mesh.interpolate_xy_coords((0.4, 1.85))[:2] ]
+
+        polygon_points = [ bigger_rect2, bigger_rect3 ]
+
+        polygon_points = [ bigger_rect2, tiny_rect2 , tiny_rect3 ]
+
+        rad = 1.5
+        arc_points = [mesh.interpolate_xy_coords((0.5 , 0))]
+        start_st = (0.5, 0.25);
+        for t in [i * 0.25 for i in range(6)]:
+            _s= rad*(1-math.cos(t)) + start_st[0]
+            _t=rad*math.sin(t) + start_st[1]
+            point = mesh.interpolate_xy_coords((_s, _t))[:2]
+            arc_points.append(point)
+
+        merge_lane_poly, merge_lane_center = roadbuilder.create_road( arc_points)
+
+        polygon_points = [ road_poly, merge_lane_poly ]
+
+        bow_points = [  mesh.interpolate_xy_coords((0.25 , 0.25)), mesh.interpolate_xy_coords((0.5 , 0.5)) ]
+
+        start_st = (0.75, 0.75);
+        bow_points = [ mesh.interpolate_xy_coords((0.25, 1.25))[:2], mesh.interpolate_xy_coords((0.5, 1.0))[:2]]
+        rad = 0.5
+        for t in [i * 0.25 for i in range(1,8)]:
+            t = t*math.pi
+            _s= rad*(0.5 - math.cos(t)) + start_st[0]
+            _t=rad*(0.5 - math.sin(t)) + start_st[1]
+            point = mesh.interpolate_xy_coords((_s, _t))[:2]
+            bow_points.append(point)
+
+        bow_points += [ mesh.interpolate_xy_coords((0.5, 1.0))[:2], mesh.interpolate_xy_coords((0.25, 0.75))[:2] ]
+
+        bow_lane_poly, bow_lane_center = roadbuilder.create_road(  bow_points )      
+        polygon_points = [ bow_lane_poly ] 
+
+        rad = 1.5
+        self_overlap_points = [ mesh.interpolate_xy_coords((0.5 , 0)) ]
+        start_st = (0.5, 0.25);
+
+        for t in [ i * 0.1 for i in range(10) ]:
+            _s= rad*(1-math.cos(t)) + start_st[0]
+            _t=rad*math.sin(2.5*t) + start_st[1]
+            point = mesh.interpolate_xy_coords((_s, _t))[:2]
+            self_overlap_points.append(point)  
+
+        self_overlap_lane_poly, self_overlap_lane_center = roadbuilder.create_road( self_overlap_points )      
+        
+        # polygon_points = [ self_overlap_lane_poly ] 
+        # # # polygon_points = [ bigger_rect2 ]
 
         # p1 = [(543270.0, 4943474.0),
         #         (543273.0, 4943476.0),
@@ -4847,6 +6494,9 @@ if __name__ == "__main__":
         #plt.plot(x, y, zorder=10, color="pink")
 
 
+
+
+
         tri_edge_processed_dict = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: False)))
 
         # 
@@ -4858,10 +6508,143 @@ if __name__ == "__main__":
         tri_dict = defaultdict(list)
         test_dict = defaultdict(int)
 
-        mesh.perform_clipping_degenerate(  [ ccw_quad_points ] )
+        '''
+        mesh.perform_clipping_degenerate( polygon_points )
+        mesh.create_arrange_edges( polygon_points )
+        #return [],[]
+        mesh_edge_owners = defaultdict( list )
+        mesh_face_owners = defaultdict( list )
+        for poly_i in range(len(polygon_points)):
+            arr_edges = mesh.traverse_clip_poly(poly_i, polygon_points)
+            mesh.create_face_edge_owner_dicts( mesh_face_owners, mesh_edge_owners, arr_edges )
+        mesh.merge_mesh_edge_entities( 0 , mesh_edge_owners[0] )
+        '''
+
+        #mesh_edge_owners, mesh_face_owners = mesh.process_clip_polys(polygon_points)
+
+        poly_faces = []
+
+        arr_edges , poly_faces = mesh.process_clip_polys(polygon_points) ;
 
         #
-        # can we shoot GRATICULES?
+        # Need this!
+        #
+        #mesh.label_arrange_vert_clip_index( polygon_points, 0 );
+        #
+
+        '''
+        for f_i, fa in enumerate(poly_faces):
+
+            poly_id = fa.poly_id;
+
+            if fa.loop_verts:
+                loop_vert = list(fa.loop_verts)[0]
+                
+                center_index = int(mesh.arrange_verts[loop_vert].orig_poly_index[poly_id] % len(polygon_points[poly_id])/2)
+
+                poly_point_tups = [mesh.arrange_verts[indx].point for indx in fa.indices];
+            
+                poly_points = [ glm.vec2(p) for p in poly_point_tups ];
+                
+
+                print(f"road center index: {center_index}");
+                road_center = glm.vec2( self_overlap_lane_center[center_index] );
+
+            poly_center = sum(poly_points, glm.vec2(0)) / len(poly_points);
+
+            poly_center_winding = mesh.windingNumber(poly_points, poly_center);
+
+            road_center_winding = mesh.windingFacePoint(fa, road_center);
+
+            print(f"Poly # {f_i} road center winding: {road_center_winding}, poly center winding: {poly_center_winding}")
+
+        
+        print(f"Main road poly center for inner loop: { mesh.windingFacePoint(poly_faces[0], poly_center) }")
+        '''            
+        
+        # mesh.perform_clipping_degenerate( polygon_points )
+        # mesh.create_arrange_edges( polygon_points )
+        # arr_edges = mesh.traverse_clip_poly(0, polygon_points)
+        # #arr_edges_2 = mesh.traverse_clip_poly(1, polygon_points)
+        # #arr_edges_3 = mesh.traverse_clip_poly(2, polygon_points)
+
+        # mesh_edge_owners1, mesh_face_owners1 = mesh.create_face_edge_owner_dicts( arr_edges )
+        # #mesh_edge_owners2, mesh_face_owners2 = mesh.create_face_edge_owner_dicts( arr_edges_2 )
+        # #mesh_edge_owners3, mesh_face_owners3 = mesh.create_face_edge_owner_dicts( arr_edges_3 )
+
+        # # merge_mesh_edge_entities( self, mesh_edge_index, mesh_entities )
+
+        # #
+        # #
+        # # find the edge owned arrange_edges
+        # #
+        # #
+        # new_arrange_edges = mesh.find_arrange_edge_intersects( mesh_edge_owners1\
+        #         )#, mesh_edge_owners2 \
+        #         #, mesh_edge_owners3 )
+
+        # # ZIV
+        # new_face_arrange_edges = mesh.find_arrange_face_intersects( mesh_face_owners1
+        #                                             )#, mesh_face_owners2
+        #                                              #, mesh_face_owners3 )
+
+        # remaining_arrange_edges = mesh.find_remaining_arrange( mesh_edge_owners1 )
+
+        # all_arr_edges = new_arrange_edges + new_face_arrange_edges + remaining_arrange_edges
+
+        # mesh.create_half_edges( all_arr_edges );
+
+        # arr_edge_dict = {
+        #     "edge owned": new_arrange_edges,
+        #     "face owned": new_face_arrange_edges,
+        #     "no entities": remaining_arrange_edges,
+        # }
+
+        
+        # poly_0_faces = mesh.traverse_faces( 0, all_arr_edges )
+        
+        #poly_1_faces = mesh.traverse_faces( 1, all_arr_edges )
+        #poly_2_faces = mesh.traverse_faces( 2, all_arr_edges )
+
+        #
+        # CSV writing of edges
+        '''
+        CSV_FILE_NAME = "3_poly_arrange_edge_ccw.csv"
+        csv_path = cfg.output_dir / CSV_FILE_NAME        
+        header = ["Owner" , "v0" , "v1" , "member_set", "CCW"];
+
+        with open(csv_path, mode='w', newline="", encoding="utf-8") as f:
+
+            writr = csv.writer(f);
+
+            writr.writerow(header);
+
+            for k, arr_edges in arr_edge_dict.items():
+                for arr_edge in arr_edges:
+                    row = [ k , arr_edge.v0 , arr_edge.v1 , str(arr_edge.member_dict) ];
+                    writr.writerow(row)
+        '''
+
+        #
+        # for ArrangeEdges of the Mesh volumetric we need the edges not represented in
+        # Mesh edge owners
+        #
+        
+        #
+        # remaining_arrange_edges = mesh.find_remaining_arrange( mesh_edge_owners1, mesh_edge_owners2)
+        #
+        # new_edges = face_new_edges+new_arrange_edges+remaining_arrange_edges
+
+        # edge_indi = 0
+        # edges1 = mesh_edge_owners1.get(edge_indi, [])
+        # edges2 = mesh_edge_owners2.get(edge_indi, [])
+        # print(f"clip 1 # edges: {edges1}")
+        # print(f"clip 2 # edges: {edges2}")
+        # ordered_verts = mesh.get_edge_owned_arrange_edges(edge_indi, edges1, edges2)
+        # ordered_verts = sorted( ordered_verts )
+
+        #
+        # can we shoot GRATICULES? Shut
         vert_index = 4
 
         '''
@@ -4894,77 +6677,126 @@ if __name__ == "__main__":
                                 , GraticuleType.DIAG
                                 , vert_index
                                 , [ ccw_quad_points ] )
-        '''                        
+        '''
 
-        # Old way
-        #
-        # mesh.init_arrange_vert_index( [ ccw_quad_points ] )
-        # mesh.split_edges( [ ccw_quad_points ] )
+        fig, ax = plt.subplots( figsize=(14, 14) )
+        fig = plt.figure(figsize=(8, 10), dpi=120)
 
-        mesh.create_arrange_edges( [ ccw_quad_points ] )
+        gs = fig.add_gridspec(
+            2,
+            1,
+            height_ratios=[1, 0.01],
+            hspace=0.08,
+            wspace= 0.35
+        )
 
-        faces = mesh.traverse_faces()
+        ax = fig.add_subplot(gs[0])
 
-        # clip_edge : ArrangeEdge = mesh.arrange_edges[-1]
-        # assert clip_edge.type == ArrangeType.CLIP
+        ax.set_title( "Arrange Half-Edges" )
 
-        # v0 = 1
-        # v1 = 9
-        # v0 = 4
-        # v1 = 1
-
-        # v0_arrange = mesh.arrange_verts[ v0 ]
-        # v1_arrange = mesh.arrange_verts[ v1 ]
-        # inside_clip_half = None
-
-        # for _half_edge in v0_arrange.edges:
-
-        #     if _half_edge.v1 == v1:
-
-        #         inside_clip_half = _half_edge
-        #         break;
-        
-        #
-        #
-        #
-        # if inside_clip_half is None:
-        #     print("Could not find half edge ???")
-
-        # else:
-
-        #     curr_vert = v1_arrange
-        #     curr_half_edge = _half_edge
-
-        #     while(True):
-        #         outgoing = curr_vert.edges
-        #         twin_pos = curr_half_edge.twin
-
-        #         print(f"Curr half edge: {curr_half_edge.v0, curr_half_edge.v1}")
-
-        #         curr_half_edge = outgoing[(twin_pos - 1) % len(outgoing)]
-
-        #         curr_vert = mesh.arrange_verts[ curr_half_edge.v1 ]
-                
-        #         if curr_half_edge.v1 == v1:
-        #             break;
-
-
-            #
-            # if i == 0 then this wraps back to
-            # last index
-            #outgoing[(twin_pos - 1) % len(outgoing)]
+        ax_text = fig.add_subplot(gs[1])
 
         #
         # plotting
         #
+        for poly in polygon_points:
 
-        x , y  = zip( *ccw_quad_points )
+            #
+            #
+            continue;
+            x , y  = zip( *poly )
         
-        plt.plot(x, y, 'o', zorder=20)
+            ax.plot(x, y, 'o', zorder=20)
 
-        x,y = zip( *ccw_quad_points + [ccw_quad_points[0]] )
+            x,y = zip( *poly + [poly[0]] )
 
-        plt.plot(x, y, zorder=19, color="green")
+            ax.plot(x, y, zorder=19, color="green")
+
+        x , y = zip(*bow_lane_poly)
+        #ax.plot(x, y, 'o', zorder=20)
+        #x,y = zip( *bow_lane_poly + [ bow_lane_poly[0] ] )
+        #ax.plot(x, y, zorder=19, color="orange")
+
+
+        def plot_half_edges(  poly_id: int, indices: list[int], buff : int = 3, _r:float = 0.3  ):
+
+            min_point = glm.dvec2(100000000)
+            max_point = glm.dvec2(-100000000)
+            for arr_vert in indices:
+                test_vert = mesh.arrange_verts[arr_vert];
+                
+                for edge in test_vert.edges:
+                    test_edge = edge;
+                    test_vert1 = mesh.arrange_verts[test_edge.v1]
+
+                    test_vert0_glm = glm.dvec2( test_vert.point ) ;
+                    test_vert1_glm = glm.dvec2( test_vert1.point ) ;
+
+                    min_point = glm.min(test_vert0_glm,min_point)
+                    min_point = glm.min(test_vert1_glm,min_point)
+                    max_point = glm.max(test_vert0_glm, max_point)
+                    max_point = glm.max(test_vert1_glm, max_point)
+
+                    
+                    _v = test_vert1_glm - test_vert0_glm;
+                    test_vert1_glm = test_vert0_glm + _v * 0.9 ;
+
+                    left_rot_matrix = glm.dmat2(0, 1, -1, 0)
+                    right_rot_matrix = glm.dmat2(0, -1, 1, 0)
+
+                    l_v, r_v = glm.normalize(left_rot_matrix * _v), glm.normalize(right_rot_matrix * _v)
+
+
+                    if poly_id not in edge.member_dict:
+                        continue;
+
+                    print(f"EDGE: {edge}")
+                    
+                    if edge.member_dict[poly_id]: # CCW
+                        
+                        arro_vert0 = test_vert0_glm  + r_v*_r ;
+                        arro_vert1 = test_vert1_glm  + r_v*_r ;
+                        col = "blue"
+                    else: # CW
+                        arro_vert0 = test_vert0_glm + r_v*_r ;
+                        arro_vert1 = test_vert1_glm + r_v*_r ;
+                        col = "red"
+
+                    ax.annotate("", 
+                        xy=arro_vert1,      # tip destination
+                        xytext=arro_vert0,  # arrow starting point
+                        arrowprops=dict(arrowstyle="->", color=col, lw=2), zorder= 20)
+
+            min_point = min_point - glm.dvec2(buff)
+            max_point = max_point + glm.dvec2(buff)
+
+            print(f"MIN: {min_point }")
+            print(f"MAX: {max_point }")
+            ax.set_xlim(min_point[0], max_point[0])
+            ax.set_ylim(min_point[1], max_point[1])
+
+            styles=[{"color": "red", "label": "CW"},
+                {"color": "blue", "label": "CCW"}]
+            legend_handles = [
+                FancyArrowPatch(
+                    (0, 0), (1, 0),
+                    arrowstyle="-|>",
+                    color=style["color"],
+                    linewidth=1,
+                    label=style["label"]
+                )
+                for style in styles
+            ]
+
+            ax.legend(
+                loc="upper center",
+                bbox_to_anchor=(0.6, 0.95),
+                ncol=3,
+                frameon=False,
+                handles=legend_handles
+            )
+
+        plot_half_edges( 0, [20,21,22, 29, 31,19, 46, 32, 30, 41, 42,44, 9, 45, 18, 10, 33, 43, 34], 2.5, 0.025 );
 
         triang = mtri.Triangulation(
             xs.ravel(),
@@ -4972,20 +6804,130 @@ if __name__ == "__main__":
             np.asarray(index_array)
         )
 
-        plt.triplot(triang, 'go-', label='DEM Mesh', color='black', linewidth=1)
-        '''
-        for unique_edge in arrange_edges:
-            p1 = mesh.arrange_verts[unique_edge[0]].point
-            p2 = mesh.arrange_verts[unique_edge[1]].point
+        mesh_arr_verts = [ ar.point for ar in mesh.arrange_verts.values() if ar.member_counter == Counter({-1: 2}) ]
+        clip_arr_verts = [ ar.point for ar in mesh.arrange_verts.values() if -1 not in ar.member_counter.keys() and len(ar.member_counter.keys()) > 0 ]
+        inters_arr_verts = [ ar.point for ar in mesh.arrange_verts.values() if len(ar.member_counter.keys()) > 1 ]
 
-            x = [p1[0],p2[0]]
-            y = [p1[1],p2[1]]
-            plt.plot(x, y, color="red", marker="o", linestyle="-")
+        '''
+        mesh_verts = [ ar.point for ar in mesh.arrange_verts.values() if ar.member_set == {0} ]
+        clip_verts = [ ar.point for ar in mesh.arrange_verts.values() if 0 not in ar.member_set and len(ar.member_set) > 0 ]
+        inters_verts = [ ar.point for ar in mesh.arrange_verts.values() if len(ar.member_set) > 1 ]
+        '''
+
+        MESH_VERT_COLOR = "#2F6BFF" 
+        CLIP_VERT_COLOR = "#E23D4F"
+        EDGE_INTERS_COLOR = "#8954A7"
+
+        colors = {
+            "Mesh Vertex": MESH_VERT_COLOR ,
+            "Clip Vertex": CLIP_VERT_COLOR ,
+            "Mesh-Clip Edge Intersection" : EDGE_INTERS_COLOR
+        }
+
+        #
+        #
+        # 
+        '''
+        x,y = zip( *mesh_arr_verts )
+        ax.plot(x, y, "o", zorder=10, color=MESH_VERT_COLOR, label="Mesh Verts")
+        x,y = zip( *clip_arr_verts )
+        plt.plot(x, y, "o", zorder=10, color=CLIP_VERT_COLOR , label="Clip Verts")
+        x,y = zip( *inters_arr_verts )
+        plt.plot(x, y, "o", zorder=10, color=EDGE_INTERS_COLOR, label="Mesh Edge Clip Edge Intersections")
+        '''
+        #x,y = zip( *road_poly )
+        #ax.plot(x, y, "o", zorder=30, color=EDGE_INTERS_COLOR, label="ROAD")
+
+        x,y = zip( *mesh_arr_verts )
+
+        ax.plot(x, y, "o", zorder=10, color=MESH_VERT_COLOR, label="Mesh Verts")
+        
+        for indx, r_v in mesh.arrange_verts.items():
+
+            if r_v.merged_to is not None:
+                continue
+
+            # # #
+            p = r_v.point
+
+            if r_v.member_counter == Counter({-1:1}):
+                color = MESH_VERT_COLOR
+            elif -1 not in  r_v.member_counter.keys():
+                color = CLIP_VERT_COLOR
+            else:
+                color = EDGE_INTERS_COLOR
+            
+            ax.scatter(
+                p[0],
+                p[1],
+                color=color,
+                s=20,
+                zorder=20
+            )
+
+            ax.annotate(
+                f"{r_v.index}" ,
+                xy=(p[0], p[1]) ,
+                xytext=(6, 6) , # offset from dot
+                textcoords="offset points",
+                fontsize=11,
+                fontstyle="italic",
+                zorder=21,
+                ha="left",
+                va="bottom",
+                bbox=dict(
+                    boxstyle="round,pad=0.10",
+                    facecolor="white",
+                    edgecolor="none",
+                    alpha=0.65,
+                ),
+            )
+
+        ax.triplot(triang, 'go-', label='DEM Mesh', color='black', linewidth=1)
+
+        '''
+        legend_elements = [
+            Line2D([0], [0], marker='o', color='w',
+                markerfacecolor=color, markersize=8,
+                label=f"{category}")
+            for category, color in colors.items()
+        ]
+        ax_text.legend( handles=legend_elements, loc="center left" )
+        '''
 
         
 
-        print(f"# unique edges: {len(mesh.tri_edge_index)}")
+        #
+        # ORANGE FOR EDGE-OWNED
+        #
         '''
+        for unique_edge in new_arrange_edges:
+            p1 = mesh.arrange_verts[unique_edge.v0].point
+            p2 = mesh.arrange_verts[unique_edge.v1].point
+
+            x = [p1[0],p2[0]]
+            y = [p1[1],p2[1]]
+
+            col
+
+            ax.plot(x, y, color="orange", zorder=23 ,marker="o", linestyle="-")
+        '''
+
+
+        #
+        # no plot edge now
+        #
+        
+        for arr_edge in arr_edges:
+
+            if 0 in arr_edge.member_dict:
+                p1 = mesh.arrange_verts[arr_edge.v0].point
+                p2 = mesh.arrange_verts[arr_edge.v1].point
+
+                xs,ys = zip(*[p1,p2])
+                ax.plot(xs, ys , zorder=8 , color="black");
+        
+
         ed = defaultdict(int)
         for edge_i, e in enumerate(mesh.tri_edge_index):
 
@@ -4995,8 +6937,8 @@ if __name__ == "__main__":
             typ = mesh.get_type_edge(edge_i)
 
             ed[typ]+=1
-            plt.text(e_avg.x, e_avg.y, f"{edge_i}", fontsize=12, color="red",  zorder=20)
-            #print(f"plotted edge: {edge_i}")
+            ax.text(e_avg.x, e_avg.y, f"{edge_i}", fontsize=12, color="red",  zorder=20)
+            
         
         for tri_index, tri in enumerate(index_array):
             tot_x = 0.0
@@ -5007,10 +6949,89 @@ if __name__ == "__main__":
                 tot_x += buffer_array[_x, _y,0]
                 tot_y += buffer_array[_x, _y,1]
 
-            #plt.text(tot_x/3, tot_y/3, f"{tri_index}", fontsize=12, color="yellow",  zorder=20)
+            ax.text(tot_x/3, tot_y/3, f"{tri_index}", fontsize=12, color="blue",  zorder=20)
 
             texts = [] 
+
+        ax_text.axis("off")
+
+        colors = ['pink', 'orange', 'green', 'blue', 'red', 'gray']
+
+        for _i , face in enumerate(poly_faces):
+            #
+            #for indx in face.indices:
+            #
+            break;
+
+            tup_poly = [mesh.arrange_verts[indx].point for indx in face.indices] 
+            poly = Polygon(tup_poly, facecolor=colors[_i%len(colors)], edgecolor='black', linewidth=2, zorder=8)  
+            ax.add_patch(poly)
+        
+
         '''
+        label_texts = []
+        arr_verts_list = [v for k, v in sorted(mesh.arrange_verts.items())]
+        chunked_list = [arr_verts_list[i:i + 4] for i in range(0, len(arr_verts_list), 4)]
+        y = 0.92
+
+        for inner_list in chunked_list:
+
+            frmt_str = ""
+            for arr_edge in inner_list:
+                frmt_str += str(f"I: {arr_edge.index}, MEMBERS: {arr_edge.member_set} ,")
+
+            x = 0.0
+            
+            ax_text.text(
+                x,
+                y,
+                frmt_str,
+                transform=ax_text.transAxes,
+                ha="left",
+                va="top",
+                fontsize=9,
+                family="sans-serif"
+                #color="red" if inters[i].degenerate and edge_plot else "black",
+            )
+            y-=0.15
+
+        '''
+        y = 0.85
+        '''
+        for k, arrange_edges in arr_edge_dict.items():
+            for i, __e in enumerate(arrange_edges):
+    
+
+                #owner = f"Mesh Edge: {__e.mesh_edge_owner}" if __e.mesh_edge_owner is not None \
+                #    else f"Mesh Face: {__e.mesh_face_owner}"
+
+                frmt_str = f"Edge ({__e.v0}, {__e.v1}) members " + str(__e.member_set) 
+
+                if i % 3 != 0:
+                    x -= 0.38 
+                else: 
+                    x = 0.70
+
+                ax_text.text(
+                    x,
+                    y,
+                    frmt_str,
+                    transform=ax_text.transAxes,
+                    ha="left",
+                    va="top",
+                    fontsize=9,
+                    family="sans-serif"
+                    #color="red" if inters[i].degenerate and edge_plot else "black",
+                )
+
+                if i % 3 == 2:
+                    y-=0.075
+
+            y-=0.075
+            ax_text.text(x, y, "─" * 20);
+            y-=0.075
+        '''
+        
         for indx, r_v in mesh.arrange_verts.items():
 
             if r_v.merged_to is not None:
@@ -5044,7 +7065,7 @@ if __name__ == "__main__":
                 ),
             )
             #texts.append(txt)
-
+        
         # adjust_text(
         #     texts,
         #     ax=ax,
@@ -5057,7 +7078,6 @@ if __name__ == "__main__":
         #     max_move=(12, 12),
         #     iter_lim=200,
         # )
-        '''
 
         plt.show()
 
